@@ -1,0 +1,18 @@
+# 总仓库只有两类依赖:CI 用的 action 和 e2e/ 的 Playwright。
+# 子模块指针不交给 dependabot:它们要「一组一起对齐、确认能一起跑」之后才提交(见 README「版本对齐」)。
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: npm
+    directory: /e2e
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
