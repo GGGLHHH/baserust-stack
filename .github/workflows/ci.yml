@@ -17,7 +17,7 @@ jobs:
     name: scripts · configs · versions
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
           # 默认的 GITHUB_TOKEN 只能读本仓库。子模块是私有仓库时(new-project.sh 默认建私有的),
@@ -57,7 +57,7 @@ jobs:
     name: end-to-end smoke
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
@@ -69,10 +69,10 @@ jobs:
         with:
           workspaces: baserust
       # 前端:pnpm 版本取 package.json 的 packageManager;Node 和 basereact 的 CI / Dockerfile 一致。
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           package_json_file: basereact/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: pnpm
@@ -93,7 +93,7 @@ jobs:
         run: pnpm exec playwright test
       - name: Upload Playwright report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: playwright-report
           path: |
