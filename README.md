@@ -45,7 +45,7 @@ docker compose up -d --build      # 首次要编译 Rust release 镜像，约 10
 组成：
 
 - `compose.yaml` 用 `include` **原样复用** `baserust/docker-compose.yml`（pg / migrate / nats / minio / app / idm / nginx / dbhub），不复制、不改它；只额外加一个 `web` 服务（`basereact/Dockerfile`，TanStack Start SSR）。
-- `deploy/baserust.override.yml` 把 nginx 的配置换成 `deploy/nginx.conf`：和 `baserust/nginx.conf` 完全相同，只有 `location /` 从 404 改成反代到 `web`。前端和 `/api` 同源，httponly cookie 不跨域。
+- `deploy/baserust.override.yml` 把 nginx 的配置换成 `deploy/nginx.conf`：和 `baserust/nginx.conf` 完全相同，只有 `location /` 从 404 改成反代到 `web`。前端和 `/api` 同源，httponly cookie 不跨域。文本类响应（API 的 JSON、SSR 的 HTML）在这一层 gzip；前端的静态资源构建时已预压缩成 `.br` / `.gz`，由 `web` 容器直接回。
 - 端口、凭据在 `.env.compose` 里改（或用同名环境变量临时覆盖）。后端 `${VAR}` 只从这份取，不读 `baserust/.env`（那份给本机 `just dev` 用）。
 
 baserust 改了 `nginx.conf` 之后，跑一下 `bash scripts/check-nginx-drift.sh` 看 `deploy/nginx.conf` 要不要同步。
@@ -73,6 +73,19 @@ cd basereact && pnpm dev   # 前端 :7621（读 basereact/.env，/api 代理到 
 `just` 的其他目标：`just up`（整栈）、`just ps`、`just down`。
 
 > 前端改完要看效果，日常更快的是本机 `pnpm dev`（见下文「本地联调」）；compose 适合整栈验收、给别人演示。
+
+### 端到端冒烟测试
+
+`e2e/` 是一组 Playwright 用例：真浏览器 → 前端 dev server → `/api` 代理 → 内存模式的后端。钉的是「这一组子模块指针拼在一起还能用」——登录、会话 cookie、路由守卫、统一错误契约；各仓库自己的细节由各自的测试覆盖。不需要 docker，也不碰本机的数据库。
+
+```bash
+cd e2e && pnpm install && pnpm exec playwright install chromium   # 只需一次：装 Playwright 和浏览器
+just e2e                                                          # 自己起后端（首次要编译）和前端，跑完自己关
+```
+
+后端由 `e2e/scripts/backend.mjs` 在 `baserust/` 里编译、在 `e2e/` 里启动——读不到 `baserust/.env`，所以一定是内存模式（seed 自带 `admin` / `pwd`）。端口用 18237 / 17721，和日常开发的 8137 / 7621 错开；本机这两个端口上已经有服务时直接复用（方便开着服务反复跑）。CI 的 `e2e` job 跑同一套，失败时把 Playwright 的报告和 trace 传成 artifact。
+
+要对着已经跑起来的整栈验收（`docker compose up` 之后、或者部署好的环境），给一个地址即可，这时不会自己起服务：`E2E_BASE_URL=http://localhost just e2e`。
 
 ## 拉取
 

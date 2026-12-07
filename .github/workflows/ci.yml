@@ -30,6 +30,12 @@ jobs:
       - name: nginx config drift
         run: bash scripts/check-nginx-drift.sh
       # 子模块指针必须等于 baserust/Cargo.lock 锁的 idm / content 提交(打包用子模块源码构建)。
+      # 两份网关配置都让 nginx 自己过一遍语法(`resolve` 这类参数老版本不认,在这里就会红)。
+      - name: nginx config syntax
+        run: |
+          for conf in baserust/nginx.conf deploy/nginx.conf; do
+            docker run --rm -v "$PWD/$conf:/etc/nginx/nginx.conf:ro" nginx:alpine nginx -t
+          done
       - name: Submodules match Cargo.lock
         run: bash scripts/check-git-deps.sh
       - name: Dev compose config
@@ -44,3 +50,54 @@ jobs:
           cp "$tmp/.env.prod" "$tmp/pkg/.env"
           docker compose -p citest --project-directory "$tmp/pkg" \
             -f "$tmp/pkg/docker-compose.prod.yml" -f "$tmp/pkg/compose.web.yml" config -q
+
+  # 整栈端到端冒烟(e2e/):真浏览器 → 前端 dev server → /api 代理 → 内存模式的后端。
+  # 钉的是「这一组子模块指针拼在一起还能用」:登录、会话 cookie、路由守卫、统一错误契约。不需要 docker。
+  e2e:
+    name: end-to-end smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+      # 后端:工具链版本取 baserust/rust-toolchain.toml(和 baserust 自己的 CI 一致)。
+      - name: Install Rust toolchain
+        working-directory: baserust
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: baserust
+      # 前端:pnpm 版本取 package.json 的 packageManager;Node 和 basereact 的 CI / Dockerfile 一致。
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: basereact/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: |
+            basereact/pnpm-lock.yaml
+            e2e/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        working-directory: basereact
+        run: pnpm install --frozen-lockfile
+      - name: Install e2e dependencies and browser
+        working-directory: e2e
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      # 后端和前端都由 playwright.config.ts 的 webServer 自己起(冷缓存时要先编译整个后端)。
+      - name: Run end-to-end smoke tests
+        working-directory: e2e
+        run: pnpm exec playwright test
+      - name: Upload Playwright report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            e2e/playwright-report/
+            e2e/test-results/
+          retention-days: 7
+          if-no-files-found: ignore

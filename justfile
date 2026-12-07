@@ -81,6 +81,12 @@ ps:
 down *flags:
     docker compose down {{flags}}
 
+# ── 端到端冒烟(e2e/,说明见 README「端到端冒烟测试」)──
+# 真浏览器 → 前端 dev server → /api 代理 → 内存模式的后端;不需要 docker,不碰本机的数据库。
+# 首次先装浏览器:cd e2e && pnpm install && pnpm exec playwright install chromium
+e2e *args:
+    cd e2e && pnpm install --frozen-lockfile && pnpm exec playwright test {{args}}
+
 # ── 生产部署(scripts/prod,说明见 scripts/prod/README.md)──
 # 一次性生成生产配置:just prod-init --name shop --port 8080
 prod-init *args:
