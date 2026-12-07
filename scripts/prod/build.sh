@@ -230,7 +230,8 @@ DEPLOY_IMAGES_DIR="\$(dirname "\$SELF")/images" bash "\$WORK/$PKG_NAME/deploy.sh
 exit
 __PAYLOAD__
 HEADER
-if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+# 不用管道接 grep -q:开着 pipefail 时,grep 一匹配就退出,前面的 tar 可能吃到 SIGPIPE,整条管道算失败 → 偶发误判成非 GNU tar。
+if grep -qi 'gnu tar' <<<"$(tar --version 2>/dev/null)"; then
   tar_own=(--owner=0 --group=0 --numeric-owner --no-xattrs)
 else
   tar_own=(--uid 0 --gid 0 --no-xattrs --no-mac-metadata)
