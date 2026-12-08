@@ -147,15 +147,15 @@ fi
 # 从多租户之前的版本升级时,search 迁移 0003 建出的租户成员索引是空的(账号目录也只有旧投影的内容),投影器只处理
 # 之后的新事件:要用 rebuild_search 从 idm + profile 的当前状态全量回填一次(幂等;投影漂移时也可以手动跑)。
 # 跑不跑看上面迁移前留的标记(升级那次 / 上次回填没成功),DEPLOY_REBUILD_SEARCH=1 强制跑。
-# 同一镜像覆盖 entrypoint,环境变量同 app 进程,另补 search 库地址。
+# 用 docker-compose.prod.yml 里专门的一次性服务 rebuild-search(同一镜像):它单独拿 idm / app / search 三个库的
+# 地址和账号。不能借 app 服务的环境跑 —— 常驻的 app 容器里没有 idm、search 的密码(最小权限)。
 step "search 读模型"
 if [ -e "$REBUILD_MARK" ] || [ "${DEPLOY_REBUILD_SEARCH:-}" = 1 ]; then
   echo "  回填账号目录 / 成员索引(rebuild_search)"
-  "${COMPOSE[@]}" run --rm --no-deps -T --entrypoint rebuild_search \
-    -e SEARCH_DB_HOST=pg -e SEARCH_DB_PORT=5432 app 2>&1 | sed 's/^/  /' \
+  "${COMPOSE[@]}" run --rm --no-deps -T rebuild-search 2>&1 | sed 's/^/  /' \
     || die "rebuild_search 失败(服务已启动,但后台成员列表 / 账号列表可能缺人)。排查后重新部署会自动再跑;
   也可以在 $DEPLOY_DIR 手动跑(成功后删掉 $DEPLOY_DIR/$REBUILD_MARK):
-  docker compose -p $NAME -f docker-compose.prod.yml -f compose.web.yml run --rm --no-deps -T --entrypoint rebuild_search -e SEARCH_DB_HOST=pg -e SEARCH_DB_PORT=5432 app"
+  docker compose -p $NAME -f docker-compose.prod.yml -f compose.web.yml run --rm --no-deps -T rebuild-search"
   rm -f "$REBUILD_MARK"
 else
   echo "  不需要回填,跳过(要强制回填:DEPLOY_REBUILD_SEARCH=1)"

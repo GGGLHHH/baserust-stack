@@ -165,21 +165,21 @@ deploy 1
 check "部署成功" 0 "$rc"
 check "拆账号之前先停 app / idm" yes "$(before 'stop app idm' 'exec 10-tenancy-roles')"
 check "迁移(整栈 up)之前先停 app / idm" yes "$(before 'stop app idm' 'up (整栈)')"
-check "投影器写过行也照样回填" yes "$(before 'up (整栈)' 'run .*rebuild_search')"
+check "投影器写过行也照样回填" yes "$(before 'up (整栈)' 'run .* rebuild-search$')"
 check "回填完清掉标记" no "$([ -e "$MARK" ] && echo yes || echo no)"
 
 echo "▶ 2. 已经是多租户的库再部署"
 deploy 2
 check "部署成功" 0 "$rc"
 check "不停 app / idm" no "$(has 'stop app idm')"
-check "不回填" no "$(has 'rebuild_search')"
+check "不回填" no "$(has 'run .* rebuild-search$')"
 
 echo "▶ 3. 全新库"
 new_db
 deploy 3
 check "部署成功" 0 "$rc"
 check "不停 app / idm" no "$(has 'stop app idm')"
-check "不回填" no "$(has 'rebuild_search')"
+check "不回填" no "$(has 'run .* rebuild-search$')"
 
 echo "▶ 4. 回填失败 → 下次部署补上"
 old_version_db
@@ -189,13 +189,13 @@ check "标记留着" yes "$([ -e "$MARK" ] && echo yes || echo no)"
 deploy 4b
 check "再部署成功" 0 "$rc"
 check "库已是新结构:不再停 app / idm" no "$(has 'stop app idm')"
-check "按标记补跑回填" yes "$(has 'run .*rebuild_search')"
+check "按标记补跑回填" yes "$(has 'run .* rebuild-search$')"
 check "回填完清掉标记" no "$([ -e "$MARK" ] && echo yes || echo no)"
 
 echo "▶ 5. DEPLOY_REBUILD_SEARCH=1"
 DEPLOY_REBUILD_SEARCH=1 deploy 5
 check "部署成功" 0 "$rc"
-check "强制回填" yes "$(has 'run .*rebuild_search')"
+check "强制回填" yes "$(has 'run .* rebuild-search$')"
 
 echo
 if [ "$fails" -gt 0 ]; then
