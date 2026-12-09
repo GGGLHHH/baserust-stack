@@ -1,4 +1,4 @@
-# 一键部署与数据迁移
+# 一键部署、备份恢复与数据迁移
 
 前端 + 后端 + nginx 打成**离线部署包**:本机构建镜像,服务器上传一个目录、执行一条 `bash`,
 不用 GitHub、不用 Docker Hub(第三方镜像也一起导出)。生产是**单机 docker compose**。
@@ -9,9 +9,16 @@
 |---|---|---|---|
 | 1 | 本机,只做一次 | `./scripts/prod/init.sh --name <项目名> --port <端口>` | 生成 `.env.prod`(全部随机密码)、JWT 密钥对、首个超管账号(密码只打印这一次) |
 | 2 | 本机,每次发版 | `./scripts/prod/build.sh`(首次部署用 `--all`) | 构建镜像、导出有变化的镜像、生成部署包,要上传的东西都在 `prod/update/` |
-| 3 | 服务器 | 把 `prod/update/` 整个传到一个**新的空目录**,进去用 root 执行 `bash <项目名>-deploy_<时间>.run` | 载入镜像 → 装配置到 `/opt/<项目名>/prod` → 补齐数据库 role → 启动并等全部健康检查通过 |
+| 3 | 服务器 | 把 `prod/update/` 整个传到一个**新的空目录**,进去用 root 执行 `bash <项目名>-deploy_<时间>.run` | 载入镜像 → 升级时先备份数据库 → 装配置到 `/opt/<项目名>/prod` → 补齐数据库 role → 启动、等健康检查、经网关请求一遍 → 装每日备份 |
 
 `just prod-init ...` / `just prod-build ...` 是同样的命令。首次部署和升级都是第 3 步这一条。
+部署完按提示删掉上传的目录:部署包里有明文 `.env` 和 JWT 私钥(`.run` 会先把自己改成只有 root 能读,解包也是)。
+
+| 在服务器的 `/opt/<项目名>/prod` 里 | |
+|---|---|
+| `bash rollback.sh` | 退回上一版,见[回滚](#回滚) |
+| `bash backup.sh` | 手动备份一次(每天自动跑一次),见[备份与恢复](#备份与恢复) |
+| `bash restore.sh <备份目录>` | 从备份恢复 |
 
 ### init.sh
 
@@ -20,20 +27,24 @@
 ./scripts/prod/init.sh --name shop --port 8080 --domain admin.example.com
 ```
 
-- 生成的 `.env.prod`、`prod-secrets/`(JWT 密钥、超管账号)都在 `.gitignore` 里。**备份它们**:
-  丢了 MinIO 凭据就读不出已存的文件;换了 JWT 密钥所有人要重新登录。
+- 生成的 `.env.prod`、`prod-secrets/`(JWT 密钥、超管账号)都在 `.gitignore` 里。**备份它们**:服务器上的数据备份不含这些,
+  包里的密码和密钥都从这里来,丢了只能 `--force` 全部换一遍(数据不受影响,所有人要重新登录)。
+- **`--bind`**:nginx 端口绑在服务器的哪个地址,缺省 `127.0.0.1`(1Panel 就在同一台服务器上的装法),见下面「HTTPS 和端口」。
 - 模板是 `baserust/.env.prod`,每个 `CHANGE-ME` 换成随机值;MinIO 的 root 账号和 app 用的 S3 凭据自动设成同一对。
 - 要改配置就改 `.env.prod`,重新打包部署。**不要在服务器上直接改 `.env`**:每次部署都会被包里的覆盖。
 - 同一台服务器部署多个项目:项目名、端口各不相同即可(compose 项目名、目录、容器名、自家镜像名都按项目名区分)。
 - 已经有 `.env.prod` 时会拒绝覆盖;`--force` 重新生成全部密码和密钥(已部署的服务器要重新部署)。
 - **底座升级加了新配置项**(如多租户拆出的 `*_DB_OWNER_*` / `*_DB_SYSTEM_*` 数据库账号):`--add-missing`
   只把模板里有、`.env.prod` 里没有的键追加进去(`CHANGE-ME` 换成随机值),已有的密码一个不动;然后重新打包部署。
+  会改变现有部署行为的两项(`NGINX_BIND`、`RATE_LIMIT_ENABLED`)按「和原来一样」补上,并提示你看一眼要不要改。
+- **换密钥**:`--rotate jwt`(JWT 密钥对,所有人要重新登录)、`--rotate db`(全部数据库账号,含超级用户)、
+  `--rotate minio`(对象存储账号)。只换这一类,重新打包部署就生效,已有的数据和文件不受影响。
 
 ### build.sh
 
 | 命令 | 构建 | 导出到 `prod/images/` |
 |---|---|---|
-| `./scripts/prod/build.sh` | 全部(没改动的命中缓存,很快) | 只导出镜像 ID 和上次导出时不同的 |
+| `./scripts/prod/build.sh` | 全部(没改动的命中缓存,很快) | 只导出版本号或镜像 ID 和上次导出时不同的 |
 | `./scripts/prod/build.sh app web` | 只构建 / 拉取指定的 | 指定的,不管有没有变化 |
 | `./scripts/prod/build.sh --all` | 全部 | 全部(新服务器首次部署用) |
 
@@ -43,61 +54,136 @@
   构建里的 apt / cargo / npm 分别走阿里云、rsproxy.cn、npmmirror。不想走:`BUILD_MIRROR=official ./scripts/prod/build.sh`。
 - **不连 GitHub**:baserust 依赖的 `rust-idm` / `rust-content` 直接用本仓库的子模块源码(`git archive` 出当前提交)。
   打包前会核对子模块提交号和 `baserust/Cargo.lock` 一致,不一致就停下 —— 先 `git submodule update` 对齐。
-- 部署包里有 `VERSION`:总仓库和各子模块的提交号;带着没提交的改动打包会标出来(这种包没法从仓库复现)。
-- 自动模式比的是「上次导出的」,不是「服务器上的」:打了包就要把那次的 `update/` 部署上去。
-  跳过了某次部署,就用 `build.sh <服务名>` 补导出服务器缺的,拿不准就 `--all`。
+- 部署包里有 `VERSION`:总仓库和各子模块的提交号,每个镜像的名字和 ID;带着没提交的改动打包会标出来(这种包没法从仓库复现)。
+- **镜像版本**:自家镜像的 tag 是镜像 ID 的前 12 位,写死在包里的 compose 中;第三方镜像(postgres / nginx / minio / nats)的版本写死在
+  `baserust/docker-compose.prod.yml`,升级就改那里(开发用的 `docker-compose.yml` 一起改,`just check` 会查两份一致)。
+  minio 升级会改盘上格式、退不回去,postgres 换大版本要导出再导入:升之前先备份。
+- 自动模式比的是「上次导出的」,不是「服务器上的」:打了包就要把那次的 `update/` 部署上去。跳过了某次部署,服务器会在动手之前
+  报「本机缺镜像」并列出缺哪个:用 `build.sh <服务名>` 补导出,拿不准就 `--all`。
+- **前端的 sourcemap** 归档在 `prod/sourcemaps/<前端版本>/`,只留在本机,不进部署包、不上服务器。后台「系统监控 → 日志」里前端错误的
+  `release` 就是目录名,还原压缩过的调用栈:在 `basereact/` 里 `pnpm --silent resolve-stack ../prod/sourcemaps/<release> < stack.txt`。
 - `prod/images/` 保留全部镜像,是下次比较的基准,别删。
 
 ## 部署做了什么(deploy.sh,由 .run 自动调用)
 
 1. 检查:root 用户(私钥要改属主给容器用户)、docker、compose ≥ 2.20、包是否完整、`.env` 里有没有没改的 `CHANGE-ME`、
    有没有多租户新加的 owner / system 账号密码(老的 `.env.prod` 没有 → 本机 `init.sh --add-missing` 补)。
-2. 载入 `images/` 里有的镜像(没有的沿用服务器上已有的;服务器上也没有就会在启动时报错停下)。
-3. 把 compose、`.env`、nginx 配置、密钥、超管账号文件、建库脚本装到 `DEPLOY_DIR`(默认 `/opt/<项目名>/prod`)。
-   私钥和超管账号文件只给容器用户(uid 10001)读。
-4. 先起 pg,看库的结构判断是不是**从多租户之前的版本升级**(idm 里有账号表、还没有成员关系表):是的话先停
-   app / idm(迁移完成、新版本起来之前不对外服务),并在 `DEPLOY_DIR` 留标记 `.pending-rebuild-search`(第 7 步用)。
-   然后执行建库脚本补齐各 schema 的 role:initdb 只在空卷首次启动时跑,后来新加的 schema 靠这一步补上;
-   密码按 `.env` 重设(`.env` 是密码的唯一来源)。接着(**迁移之前**)做多租户的账号拆分
+2. 载入 `images/` 里有的镜像(没有的沿用服务器上已有的),核对这一版要用的镜像都在;缺了就停在这里,现有服务不动。
+3. 升级时**先备份一次数据库**(服务照常在跑;`DEPLOY_SKIP_BACKUP=1` 跳过)。备份失败就停下,什么都没改。
+   从多租户之前的版本升级(idm 里有账号表、还没有成员关系表)会在这之前先停 app / idm,并在 `DEPLOY_DIR` 留标记
+   `.pending-rebuild-search`(第 7 步用)。
+4. 把 compose、`.env`、nginx 配置、密钥、超管账号文件、建库脚本存进 `DEPLOY_DIR/releases/<包名>/`,再装到 `DEPLOY_DIR`
+   (默认 `/opt/<项目名>/prod`,只有 root 能进)。私钥和超管账号文件只给容器用户(uid 10001)读。
+5. 起 pg,执行建库脚本补齐各 schema 的 role:initdb 只在空卷首次启动时跑,后来新加的 schema 靠这一步补上;
+   密码(含超级用户)按 `.env` 重设,`.env` 是密码的唯一来源。接着(**迁移之前**)做多租户的账号拆分
    (`10-tenancy-roles.sh`):app / content / search 各拆成 owner(迁移、拥有表)/ 运行时(只有 DML)/
    system(BYPASSRLS,后台任务);老库里的表从运行时账号转给 owner、给运行时 / system 账号授 DML,数据不动,可重复执行。
    已经归 owner 的表不再重授(项目迁移里收紧的权限不会被还原,新表的授权靠 default privileges)。
-5. `up -d --wait`:迁移是一次性任务,app / idm 等它成功才启动;全部健康才算部署成功,失败会打印状态和日志。
-6. nginx 配置变了(或 nginx 没在跑)就强制重建 nginx —— 单文件挂载的配置改了,compose 自己看不出来。
-7. 有第 4 步的标记(多租户升级那次,或上次回填没成功)就回填 search 读模型:用 compose 里的一次性服务
+6. `up -d --wait`:迁移是一次性任务,app / idm 等它成功才启动;全部健康才往下走,失败会打印状态、日志和怎么退回上一版。
+   nginx 配置、JWT 密钥、超管账号文件变了就重建用到它的容器 —— 单文件挂载的内容改了,compose 自己看不出来。
+7. 有第 3 步的标记(多租户升级那次,或上次回填没成功)就回填 search 读模型:用 compose 里的一次性服务
    `rebuild-search` 跑一次 `rebuild_search`(同一镜像、幂等;它单独拿 idm / app / search 三个库的账号 —— 常驻的 app
    容器里没有 idm、search 的密码,借不了它的环境),成功才删标记;失败则部署报错、标记留着,下次部署自动再跑。
    不看「读模型是不是空的」—— 服务一起来投影器就会写行,那个判据靠不住。`DEPLOY_REBUILD_SEARCH=1` 强制跑
    (投影漂移、手动改过库时用)。
-8. 清理被新镜像顶替的旧镜像。
+8. 经 nginx 真的请求一遍 `/health`(app)、`/`(前端)、`/api/v1/frontend/auth/me`(idm,期望 401):不通就算部署失败。
+9. 装每日备份的定时任务;旧版本只留最近 3 版(`DEPLOY_KEEP_RELEASES`),多出来的连同它们的自家镜像一起删。
+   第三方镜像不删(同机别的项目可能在用),升过版本后想腾空间就自己 `docker image rm`。
 
 数据全在 `DEPLOY_DIR/data/`(postgres / minio / nats),部署只换镜像和配置,不动数据。
+
+## 回滚
+
+```bash
+cd /opt/<项目名>/prod
+bash rollback.sh --list          # 还留着哪些版本
+bash rollback.sh                 # 退回上一版(镜像和配置都在服务器上,通常一分钟以内)
+```
+
+**只回程序,不动数据。** `.env` 和密钥也回到那一版:升级之后换过的密码会退回旧值。要再回到新版本:`bash rollback.sh <版本名>`。
+
+新版本带了改表结构的迁移时,旧程序认不得新的库,脚本会先检查并停下,现有服务不受影响。两条路,它会打印出具体命令:
+
+1. **迁移能无损回退**(加了列、加了表):停 app / idm,用现在这版的 migrate 把多出来的几条 `revert` 掉,再 `rollback.sh`。
+   回退前看一眼 `baserust/migrations/<schema>/` 里对应的 `.down.sql`:升级后写进新列、新表的数据会丢。
+2. **不能**(迁移改写过数据):`bash rollback.sh <版本名> --restore <备份目录>`,程序和库一起退回升级前自动备份的那一份
+   (`bash restore.sh --list` 里名字带 `before-deploy` 的),升级后产生的数据会丢。
+
+从还没有这些脚本的老版本第一次升级上来也能退:部署时会把当时的配置和镜像存成一版。
+
+## 备份与恢复
+
+**自动的**:每天 03:30(服务器本地时间)在线备份一次,不停服务;每次升级前再单独备份一次库。在本机 `.env.prod` 里改,重新打包部署生效:
+
+| 变量 | 缺省 | |
+|---|---|---|
+| `BACKUP_DIR` | `/opt/<项目名>-backup` | 备份放哪(绝对路径)。**换到另一块盘上**:和数据同盘,盘坏了一起没 |
+| `BACKUP_KEEP` | `7` | 留最近几份。日常备份、升级前的备份分开算 |
+| `BACKUP_TIME` | `03:30` | 每天几点;`off` = 不装定时任务(已经装了的会卸掉) |
+
+- 每份一个目录:`db.dump`(整库)、`counts.txt`(同一时刻各表的行数)、`minio/`(全部文件)、校验和、当时的 `VERSION`。
+  没变的文件和上一份备份是同一份(硬链接),留 7 份不会占 7 倍空间;每份都能单独恢复、单独删。
+- 定时任务是 systemd timer:`systemctl list-timers | grep backup` 看下次什么时候跑,`journalctl -u <项目名>-backup` 看结果,
+  `systemctl --failed` 看有没有失败。关机错过的那次,开机后补跑。没有 systemd 的机器用 `/etc/cron.d`。
+- 失败时退出码非零、不留半成品、不动已有的备份;只有成功了才清理多出来的旧备份。
+- **不含 `.env` 和密钥**:它们的来源是打包那台机器上的 `.env.prod` 和 `prod-secrets/`,在那边另外备份。
+
+**再放一份到别的机器**(服务器整个没了,备份盘也在上面)。在另一台机器上定时拉,用服务器上的只读账号或密钥;`-H` 保留硬链接:
+
+```bash
+rsync -aH --delete root@<服务器>:/opt/<项目名>-backup/ /data/backup/<项目名>/
+```
+
+要防误删和勒索,别让服务器自己有权限删那台机器上的备份(所以是拉,不是推),拉的那边再自己留几份快照。
+
+### 恢复
+
+```bash
+cd /opt/<项目名>/prod
+bash restore.sh --list
+bash restore.sh /opt/<项目名>-backup/<时间>              # 库 + 文件;--db-only / --files-only 只恢复一半
+```
+
+1. 校验备份,恢复到一个临时库并逐表核对行数,文件复制到临时目录。这时网站还在正常跑,任何一步不对都停下,现有数据没动。
+2. 停 app / idm / web / nginx,换上恢复出来的库和文件,清空 JetStream,再启动并经网关检查。停机时间主要是重启的时间。
+3. 恢复前的库改名成 `<库名>_before_restore`、文件留在 `data/minio.before-restore`。确认没问题后照最后打印的命令删。
+
+备份比现在的程序旧:启动时自动跑迁移补上。备份比程序新(先回滚了程序):先部署备份里 `VERSION` 写的那一版。
+
+**整台服务器没了**:新服务器上用本机的部署包部署(`build.sh --all`),再把备份目录传上去 `restore.sh`。
+
+### 三份数据的时间点
+
+库、文件、JetStream 不是同一瞬间备份的,后果是确定的:
+
+- **库 ↔ 文件**:先导库、后复制文件,所以库里引用的文件都在备份里。备份期间新上传的文件会多出来(库里没有记录,不显示,没有害处);
+  恰好在这期间删掉的文件,恢复后那条记录还在、文件打不开。
+- **JetStream 不备份**:里面的事件都来自发件箱表(outbox),发件箱的行发布之后还留 7 天,和流的保留时长一样。恢复(和换服务器导入)时把
+  JetStream 清空,让发件箱把最近 7 天的事件按原顺序重发一遍:「已发布、下游还没消费」的不会丢;底座的投影器按编号去重,重复收到没有副作用。
+  不能留着旧的 JetStream 不管:里面有备份时刻之后的事件,会被写进读模型,编号还会和恢复后新产生的事件撞上。
+  **项目自己加的消费者也必须能重复收**(发邮件、扣费这类要自己按事件编号去重)—— JetStream 本来就只保证至少一次。
+
+### 恢复演练
+
+没恢复过的备份不算备份。每季度、以及大版本升级之前做一次,不碰线上:
+
+1. 找一台有 docker 的 Linux 机器(也可以就在这台服务器上,空间够就行)。在本机复制一份配置给演练用:
+   `cp .env.prod /tmp/drill.env`,把里面的 `COMPOSE_PROJECT_NAME` 改成 `<项目名>-drill`、`DEPLOY_DIR` 改成 `/opt/<项目名>-drill/prod`、
+   `NGINX_PORT` 换一个没用的端口、加一行 `BACKUP_TIME=off`(**四个都要改**,否则会动到线上的容器和定时任务)。
+2. `ENV_PROD=/tmp/drill.env PROD_OUT=/tmp/drill-out ./scripts/prod/build.sh --all`,把 `/tmp/drill-out/update/` 传过去照常部署。
+3. `cd /opt/<项目名>-drill/prod && bash restore.sh <最近一份备份>`。
+4. `ssh -L 8080:127.0.0.1:<演练端口> <机器>`,浏览器打开 `http://localhost:8080/admin`:能用线上账号登录、列表里有数据、能打开一个文件,才算过。
+   记下从第 3 步到能登录用了多久 —— 这就是真出事时的恢复时间。
+5. 收掉:`docker compose -p <项目名>-drill -f docker-compose.prod.yml -f compose.web.yml down`,再删 `/opt/<项目名>-drill` 和本机的 `/tmp/drill*`。
+
+## 特定版本的升级说明
 
 ### 从多租户之前的版本升级
 
 老库升级照常是「本机重新打包 → 服务器执行部署包」,但第一次要多做 / 知道几件事:
 
-0. **先备份**(迁移会改表结构、开 RLS、改属主,**没有自动回退**;要回滚只能恢复这份备份,见下面「回滚」)。
-   在服务器上,停服后整库导出、打包 MinIO 文件和 NATS 的 JetStream 数据(`data/nats`,compose 里 nats 的 `-sd /data`
-   落盘目录)。备份放项目目录外,空间约为数据量的 2 倍。JetStream 要和库**同一时刻**一起备份、一起恢复:relay 发布拿到 ack
-   就把发件箱的行标成已发布,之后事件只在 JetStream 里(保留 7 天)。库退回备份那一刻、JetStream 却留在升级之后,
-   两边就对不上:升级后新版本发的事件还在流里、会被旧版本消费;JetStream 没备份又丢了,备份时已发布、下游还没
-   消费的事件就永久丢了。
-
-   ```bash
-   cd /opt/<项目名>/prod
-   C="docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml"
-   B=/opt/<项目名>-backup/$(date +%Y%m%d-%H%M); mkdir -p "$B"
-   $C stop nginx web app idm                                   # 停服:之后不再有写入,网站从这时起不可用
-   $C exec -T pg sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$B/db.dump"
-   $C stop minio nats                                          # 文件类数据停了再打包,打到的才是一致的
-   tar -C data -cf "$B/minio.tar" minio && tar -C data -cf "$B/nats.tar" nats && $C start minio nats
-   cp .env VERSION "$B/"                                       # 记下升级前跑的是哪个版本
-   ls -lh "$B"                                                 # db.dump、minio.tar、nats.tar 都不是 0 字节再往下
-   ```
-
-   停着的服务不用手动起:部署包的 `up -d` 会以新版本把它们拉起来。另外留好**升级前那个版本**的部署包
-   (含镜像;没留就在本机切回那次的提交 `build.sh --all` 重新打)—— 部署会清掉服务器上被顶替的旧镜像。
+0. **先备份**:迁移会改表结构、开 RLS、改属主,没有自动回退。数据库由 deploy.sh 自动备份(先停 app / idm 再备份,升级期间没有写入),
+   文件不会被这次升级改动。磁盘空间要够再放一份数据库。
 
 1. **本机先补配置**:`./scripts/prod/init.sh --add-missing` —— 把 owner / system 六个数据库账号密码
    (`{APP,CONTENT,SEARCH}_DB_{OWNER,SYSTEM}_PASSWORD` 等)补进 `.env.prod`,已有的密码不动。不补的话 deploy.sh 第 1 步就停下。
@@ -132,28 +218,15 @@
    - 平台管理员(或 superadmin)**停用某个组织**会吊销**所有成员**在这个组织里的会话,包括 superadmin 自己的。
      superadmin 被踢出后从平台上下文重新进入即可(平台权限不依赖组织);普通成员要等组织恢复。
 
-**回滚**(升级失败、或升级后发现问题要退回多租户之前的版本):**只能恢复第 0 步的备份**。新版本的迁移改了表结构、
-开了 FORCE RLS、把表转给了 owner 账号;旧版本的 migrate 镜像看到库里有它不认识的迁移版本就报错退出
-(`VersionMissing`),旧代码也读写不了开了 RLS 的表 —— 没有「跑几句 SQL 退回去」的办法。升级后产生的数据会丢。
+**回滚**(退回多租户之前的版本):新版本的迁移改了表结构、开了 FORCE RLS、把表转给了 owner 账号,旧版本的 migrate 镜像看到库里有
+它不认识的迁移版本就报错退出(`VersionMissing`),旧代码也读写不了开了 RLS 的表。所以只能程序和库一起退:
 
 ```bash
 cd /opt/<项目名>/prod
-C="docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml"
-B=/opt/<项目名>-backup/<备份时间>
-$C stop nginx web app idm
-# 整库替换(和 migrate-import.sh 同样的做法:先删掉各业务 schema,再恢复;role 不在 dump 里,沿用现有的)
-$C exec -T pg sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -At -v ON_ERROR_STOP=1' <<'SQL'
-select format('drop schema %I cascade', nspname) from pg_namespace
-where nspname not in ('pg_catalog', 'information_schema', 'public', 'pg_toast') and nspname not like 'pg_%' \gexec
-SQL
-$C exec -T pg sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --exit-on-error' < "$B/db.dump"
-$C stop minio nats
-mv data/minio data/minio.after-upgrade && tar -C data -xf "$B/minio.tar"
-mv data/nats data/nats.after-upgrade && tar -C data -xf "$B/nats.tar"   # JetStream 跟着库退回备份那一刻
+bash restore.sh --list                                        # 找升级前那份(名字带 before-deploy)
+bash rollback.sh <升级前的版本名> --restore <那份备份的目录>     # 升级后产生的数据会丢
 ```
 
-然后用**升级前那个版本的部署包**照常部署(`bash <项目名>-deploy_<时间>.run`),确认无误后删掉
-`data/minio.after-upgrade`、`data/nats.after-upgrade`。
 多出来的 `*_owner` / `*_system` 数据库账号旧版本用不到,留着无害。
 
 **成员角色变更何时生效**(平时也适用):角色在 access token 的 claim 里,app 进程只验 token、不查 idm 库。
@@ -199,7 +272,7 @@ WHERE ur.role_id = r.id AND r.name = 'superadmin'
 ```
 
 然后重新部署 / 启动。直接改库不发事件,后台「账号」列表的角色列会停在旧值:跑一次 `rebuild_search`
-(命令见上面 deploy.sh 第 7 步的报错提示)。被去掉 superadmin 的人要继续当平台管理员,由 superadmin 在后台「账号」页任命。
+(`docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml run --rm --no-deps -T rebuild-search`)。被去掉 superadmin 的人要继续当平台管理员,由 superadmin 在后台「账号」页任命。
 
 **只适用于从「已经是多租户、但还没有平台管理员」的版本升级上来的部署**:退回那个版本时,旧版本读到不认识的权限串会
 **拒绝启动**(role_permissions 里有 ops:read 等),回滚前在同一个 psql 里删掉新权限的映射和 platform_admin 的行。
@@ -221,14 +294,38 @@ docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml ps
 docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml logs -f app
 ```
 
-## HTTPS
+## HTTPS 和端口
 
 nginx 只服 HTTP。HTTPS 和域名由前面的 1Panel / LB 负责:把域名反代到 `http://127.0.0.1:<端口>`,
-网站配置里加 `client_max_body_size 50m;`(上传文件)。后端 cookie 带 `Secure`,**必须经 HTTPS 访问才能登录**。
+网站配置里加 `client_max_body_size 50m;`(浏览器直传文件到 `/content/` 的上限;经 API 上传的,本项目的 nginx 放到 12 MB、后端单个文件收到 10 MB)。
+后端 cookie 带 `Secure`,**必须经 HTTPS 访问才能登录**。
 HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响应头(防嵌入、nosniff、CSP 等)nginx 已经加了。
-`.env.prod` 默认 `TRUSTED_PROXY_HOPS=2`(1Panel / LB → nginx → app 两层,取到的才是真实客户端 IP):
-nginx 的端口要用防火墙 / 安全组挡住公网、只让外层代理访问;nginx 直接对公网时改成 1。
+
+**端口绑在哪个地址**(`.env.prod` 的 `NGINX_BIND`)和**信任几层代理**(`TRUSTED_PROXY_HOPS`)要一起定:
+
+| 部署方式 | `NGINX_BIND` | `TRUSTED_PROXY_HOPS` |
+|---|---|---|
+| 1Panel / 反代和本项目在同一台服务器(`init.sh` 的缺省) | `127.0.0.1` | `2` |
+| 外层代理 / LB 在另一台机器 | 这台服务器的内网地址 | `2`(前面还有 CDN 就再加 1) |
+| 前面没有代理,nginx 直接对外 | `0.0.0.0`(要同时收 IPv6 就留空) | `1` |
+
+- **别靠主机防火墙挡这个端口**:ufw、firewalld(1Panel 的防火墙页管的就是它们)管不到 docker 发布的端口,只有云安全组和绑定地址有用。
+- 信任的层数配大了(或者端口能被绕过代理直连):客户端能伪造来源 IP,限流和审计 IP 都由对方说了算。
+  配小了:取到的是代理的地址,**所有人共用一个限流键**,高峰期成片 429。
+- 外层代理自己跑在 docker 的桥接网络里时,连不到宿主机的 127.0.0.1:让它用 host 网络(1Panel 的 OpenResty 就是),或者绑 docker 网桥的地址。
+- **老的部署**(`.env.prod` 里没有 `NGINX_BIND`)升级后行为不变,仍绑所有网卡;端口和代理层数的组合有风险时部署会提示。
+  照上表加一行 `NGINX_BIND`,重新打包部署即可。
+
+**限流**:`.env.prod` 缺省打开,每个来源 IP 每秒 50 次、突发 200 次 —— 给得宽,因为一个单位可能共用一个出口 IP。
+出现成片的 429 先核对上面的代理层数,再考虑调大 `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST`。
+
 部署前想先验证:`ssh -L <本机端口>:127.0.0.1:<端口> <服务器>`,然后本机浏览器打开 `http://localhost:<本机端口>/health`。
+
+## 资源
+
+每个常驻容器有内存上限(`APP_MEM_LIMIT` 等,缺省值见 `baserust/docker-compose.prod.yml`),某个服务内存失控时被杀的是它自己,不是数据库;
+pg 缺省不设上限。数据量上来、机器内存富余时在 `.env.prod` 里调 `PG_SHARED_BUFFERS`(一般给内存的 1/4,同时把 `PG_SHM_SIZE` 调到比它大)、
+`PG_EFFECTIVE_CACHE_SIZE`;别的参数用 `PG_EXTRA_ARGS`。超过 1 秒的 SQL 记在 pg 的日志里(`PG_LOG_MIN_DURATION`)。
 
 ## 数据迁移(旧服务器 → 新服务器)
 
@@ -238,19 +335,22 @@ nginx 的端口要用防火墙 / 安全组挡住公网、只让外层代理访�
    - 停掉 app / idm / web / nginx 并**保持停止**,网站从这时起不可用。
    - 导出整库(含各表精确行数)和 MinIO 文件,写到 `/opt/<项目名>-migrate/<项目名>-data.tar`。
    - 回滚:进项目目录 `docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml up -d`。
-     (这是回滚这次导出。回滚**程序版本**:退回多租户之前的版本只能恢复升级前的备份,见上面「从多租户之前的版本升级」
-     里的**回滚**;只有从「已是多租户、还没有平台管理员」的版本升级上来的,才用「升级到 superadmin 独占 + 平台管理员」里的回滚 SQL。)
+     (这是撤销这次导出;回滚**程序版本**见上面「回滚」。)
 2. 把 `<项目名>-data.tar` 传到新服务器的 `/opt/<项目名>-migrate/`(或和导入脚本放同一目录),**文件名不能改**。
 3. **新服务器**:`bash migrate-import.sh`
-   - 校验文件 → 停 app 等 → 清空并整库恢复 → **逐表核对行数** → 替换 MinIO 文件 → 启动并等健康检查。
-   - 任何一步不通过就停下,app 保持停止,不会带着不完整的数据启动。可以重复执行。
+   - 解开数据包,交给部署目录里的 `restore.sh`(步骤见上面「恢复」):逐表核对行数不过就停下,现有数据不动。可以重复执行。
    - 空间:导出要数据量 2 倍、导入要 3 倍的空闲空间。
 4. 验证后切 DNS。JWT 密钥和旧服务器不同的话,所有人需要重新登录一次。
 
-不迁移 NATS:里面只是已经落库事件的副本,发件箱表才是源头。
+NATS 不用迁移:导入时清空新服务器的 JetStream,由发件箱把最近 7 天的事件重发一遍(见上面「三份数据的时间点」)。
 
-## 本机验证过的
+## 测试
 
-在 Docker 虚拟机里模拟服务器(Linux 文件系统、docker CLI 容器挂 docker.sock)跑过:全新数据卷首次部署、
-再次部署(升级:只重跑迁移,其余服务不动,nginx 不重建)、导出 → 删数据 → 导入(29 张表行数一致,
-MinIO 文件可下载)、经 nginx 登录和调后台接口(app 汇总 idm 的监控数据)。
+`just test-scripts` 跑全部脚本测试(CI 每次提交都跑)。其中 `scripts/tests/deploy-lifecycle.test.sh` 在真容器上走一遍
+「老部署升级 → 带迁移的升级 → 回滚 → 备份 → 破坏 → 恢复 → 换服务器」,自家镜像用几行的桩代替;它要 root 和 Linux 文件系统。
+Windows / macOS 上在容器里跑:准备一个带 docker CLI、compose 插件、GNU coreutils 的 Debian 镜像,挂上 docker.sock 和一个两边路径相同的目录:
+
+```bash
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v /opt/lifecycle:/opt/lifecycle -v "$PWD:/w" -w /w \
+  -e LIFECYCLE_DIR=/opt/lifecycle <镜像> bash scripts/tests/deploy-lifecycle.test.sh
+```

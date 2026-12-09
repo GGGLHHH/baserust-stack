@@ -7,7 +7,6 @@
 #   docker run --rm --network container:<pg 容器> -v "$PWD:/w" -w /w \
 #     -e PGHOST=127.0.0.1 -e PGUSER=baserust -e PGPASSWORD=baserust postgres:17-alpine \
 #     bash scripts/tests/deploy-rebuild-search.test.sh
-# DEPLOY_SH=<路径> 换成别的版本的 deploy.sh(验证旧版确实不过)。
 #
 # 覆盖:
 #   1. 从多租户之前的版本升级(idm.users 在、idm.tenant_members 不在):拆账号 / 迁移之前先停 app / idm;
@@ -20,7 +19,6 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STACK="$(cd "$HERE/../.." && pwd)"
-DEPLOY_SH="${DEPLOY_SH:-$STACK/scripts/prod/deploy.sh}"
 INITDB="$STACK/baserust/scripts/initdb"
 : "${PGUSER:?要 PG 超级用户(PGUSER / PGPASSWORD / PGHOST / PGPORT)}"
 [ "$(id -u)" -eq 0 ] || { echo "要 root(deploy.sh 要求):在容器里跑"; exit 1; }
@@ -29,7 +27,7 @@ DB=deploy_verify
 ROLES=(dv_app dv_app_owner dv_app_system dv_idm dv_content dv_content_owner dv_content_system
        dv_srch dv_srch_owner dv_srch_system dv_ops)
 # 「pg 容器」里的环境变量:桩把 compose exec pg 的命令直接在本机跑,建库脚本和 deploy.sh 的查询读这些。
-export POSTGRES_USER="$PGUSER" POSTGRES_DB="$DB" PGOPTIONS="-c client_min_messages=warning"
+export POSTGRES_USER="$PGUSER" POSTGRES_PASSWORD="${PGPASSWORD:-}" POSTGRES_DB="$DB" PGOPTIONS="-c client_min_messages=warning"
 export APP_DB_USER=dv_app IDM_DB_USER=dv_idm CONTENT_DB_USER=dv_content SEARCH_DB_USER=dv_srch OPS_DB_USER=dv_ops
 export APP_DB_PASSWORD=pwd IDM_DB_PASSWORD=pwd CONTENT_DB_PASSWORD=pwd SEARCH_DB_PASSWORD=pwd OPS_DB_PASSWORD=pwd
 export APP_DB_OWNER_PASSWORD=pwd APP_DB_SYSTEM_PASSWORD=pwd CONTENT_DB_OWNER_PASSWORD=pwd
@@ -56,12 +54,16 @@ case "$1" in
   *) echo "docker $*" >>"$STUB_LOG"; exit 0 ;;
 esac
 [ "${1:-}" = version ] && { echo 2.29.0; exit 0; }
-while [ $# -gt 0 ]; do case "$1" in -p | -f) shift 2 ;; *) break ;; esac; done
+while [ $# -gt 0 ]; do case "$1" in -p | -f | --project-directory) shift 2 ;; *) break ;; esac; done
 sub="$1"; shift
 case "$sub" in
   exec)
     while [ "${1#-}" != "$1" ]; do shift; done   # -T
-    shift                                          # 服务名 pg
+    svc="$1"; shift
+    if [ "$svc" = nginx ]; then                    # 部署结尾经网关请求一遍:都通(idm 那条没登录是 401)
+      case "$*" in */api/*) printf 401 ;; *) printf 200 ;; esac
+      exit 0
+    fi
     if [ "$*" = "bash -s" ]; then                  # 建库脚本从标准输入喂进来:记下是哪一个
       script="$(cat)"
       case "$script" in
@@ -120,14 +122,16 @@ SQL
 # ── 部署包(结构同 build.sh 打出来的;镜像不需要)──
 PKG="$WORK/pkg"
 mkdir -p "$PKG/keys" "$PKG/scripts"
-cp "$DEPLOY_SH" "$PKG/deploy.sh"
+cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$PKG/"
 cp -R "$INITDB" "$PKG/scripts/initdb"
 touch "$PKG/docker-compose.prod.yml" "$PKG/compose.web.yml" "$PKG/nginx.conf" "$PKG/seed.prod.toml" \
   "$PKG/keys/prod-ed25519.pem" "$PKG/keys/prod-ed25519.pub.pem"
-echo "stack: test" >"$PKG/VERSION"
+printf 'package: dvtest-deploy\nstack: test\n' >"$PKG/VERSION"
 {
   echo "COMPOSE_PROJECT_NAME=dvtest"
   echo "NGINX_PORT=18080"
+  echo "BACKUP_TIME=off"
+  echo "BACKUP_DIR=$WORK/backup"
   for k in APP_DB_OWNER_PASSWORD APP_DB_SYSTEM_PASSWORD CONTENT_DB_OWNER_PASSWORD CONTENT_DB_SYSTEM_PASSWORD \
            SEARCH_DB_OWNER_PASSWORD SEARCH_DB_SYSTEM_PASSWORD; do echo "$k=pwd"; done
 } >"$PKG/.env"

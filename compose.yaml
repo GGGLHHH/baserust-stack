@@ -11,7 +11,8 @@
 # 后端整栈直接复用 baserust/docker-compose.yml(不复制、不改它),这里只做两件事:
 #   1. 加 web 服务(basereact 的 Dockerfile)
 #   2. 用 deploy/baserust.override.yml 把 nginx 换成带「/ → web」的配置
-# 端口、凭据等变量与 baserust 相同,可在本目录 .env 覆盖(见 .env.example)。
+# 端口、凭据等变量与 baserust 相同,在本目录的 .env.compose 里改(项目专属的放 .env.project,后者优先);
+# 同名环境变量可临时覆盖。
 
 name: baserust-stack
 
@@ -19,16 +20,30 @@ include:
   - path:
       - baserust/docker-compose.yml
       - deploy/baserust.override.yml
-    env_file: .env.compose
+    # 后面的文件覆盖前面的:.env.compose 是底座的默认值,.env.project 是项目自己的(底座里只有注释;
+    # 派生项目的开发端口由 scripts/project-overlay.sh 写在这里,同步底座时不会和 .env.compose 的改动冲突)。
+    env_file:
+      - .env.compose
+      - .env.project
 
 services:
   web:
     build:
       context: basereact
-    # distroless 镜像无 shell/curl,不配 healthcheck;nginx 只等它启动。
     environment:
       PORT: "3000"
     restart: unless-stopped
+    # distroless 镜像没有 shell / curl,用镜像里的 node 自己请求一次首页(同 deploy/prod/compose.web.yml)。
+    healthcheck:
+      test:
+        - CMD
+        - /nodejs/bin/node
+        - -e
+        - "fetch('http://127.0.0.1:3000/',{redirect:'manual'}).then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
     # 日志轮转,同 baserust/docker-compose.yml 的 x-logging(锚点不能跨文件引用)
     logging:
       driver: json-file

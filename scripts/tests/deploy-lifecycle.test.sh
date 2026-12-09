@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# 生产部署脚本的全流程测试:老部署升级 → 升级(带迁移、换密码)→ 回滚 → 备份 → 破坏 → 恢复,全部在真容器上跑。
+#   sudo bash scripts/tests/deploy-lifecycle.test.sh        要 root、docker(compose ≥ 2.20)、GNU 的 cp / find(Linux)
+#   LIFECYCLE_DIR=<目录>   工作目录(缺省 mktemp)。在「挂了 docker.sock 的容器」里跑时要指定:宿主机和容器里路径相同的目录
+#
+# compose 文件、nginx 配置、建库脚本、postgres / minio / nats / nginx 都是生产用的那一份;只有自家镜像(app / migrate / web)
+# 换成几行的桩 —— 这里测的是部署脚本,不是业务程序,不用等十几分钟的 Rust 编译。
+# 桩的版本号从 /health 和首页能读出来,用来确认「现在跑的是哪一版」。容器、网络、镜像都带 brslc<进程号> 前缀,结束时(含失败)删掉。
+#
+# 覆盖:
+#   1. 没有版本目录的老部署(:latest 镜像、.env 里没有 NGINX_BIND)升级:现状存成一版、先备份库、端口绑定不变、能退回去
+#   2. 带迁移的升级:直接回滚会被拦下并给出 revert 命令;照着做能退;也能连库一起退回升级前的备份
+#   3. 换了数据库密码和 JWT 密钥的升级:密码真的生效(含超级用户),挂载密钥的容器重建
+#   4. 备份:在线、没变的文件和上一份共用、按份数清理、失败不留半成品也不动旧备份
+#   5. 恢复:库、文件回到备份那一刻,JetStream 清空、最近 7 天的事件重发;损坏的备份被拒、现有数据不动
+#   6. 缺镜像的包在动手之前被拒;起不来的版本部署失败并能退回
+#   7. 旧服务器导出 → 导入(migrate-export.sh / migrate-import.sh)
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STACK="$(cd "$HERE/../.." && pwd)"
+[ "$(id -u)" -eq 0 ] || { echo "要 root(部署脚本要求)"; exit 1; }
+
+N="brslc$$"
+WORK="${LIFECYCLE_DIR:-$(mktemp -d)}/$N"
+D="$WORK/deploy"
+BK="$WORK/backup"
+PORT="${LIFECYCLE_PORT:-18581}"
+COMPOSE=(docker compose -p "$N" --project-directory "$D" -f "$D/docker-compose.prod.yml" -f "$D/compose.web.yml")
+mkdir -p "$WORK"
+cleanup() {
+  for id in $(docker ps -aq --filter "label=com.docker.compose.project=$N"); do docker rm -f -v "$id" >/dev/null 2>&1 || true; done
+  docker network rm "${N}_default" >/dev/null 2>&1 || true
+  for img in $(docker image ls --format '{{.Repository}}:{{.Tag}}' --filter "reference=$N-*"); do docker image rm "$img" >/dev/null 2>&1 || true; done
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fails=0
+check() { # $1=说明 $2=期望 $3=实际
+  if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1:期望 [$2],实际 [$3]"; fails=$((fails + 1)); fi
+}
+run() { # $1=期望的退出码 其余=命令;输出留在 $WORK/out
+  local want="$1" rc=0
+  shift
+  "$@" >"$WORK/out" 2>&1 </dev/null || rc=$?
+  if [ "$rc" != "$want" ]; then echo "  FAIL $*:期望退出码 $want,实际 $rc,输出:"; sed 's/^/    | /' "$WORK/out"; exit 1; fi
+}
+out_has() { if grep -q -e "$1" "$WORK/out"; then echo yes; else echo no; fi; }
+exists() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
+pinned() { sed -n "s#^ *image: *\($1:[^ ]*\).*#\1#p" "$STACK/baserust/docker-compose.prod.yml" | head -n 1; }
+
+# ── 桩镜像 ─────────────────────────────────────────────
+NGINX="$(pinned nginx)"; POSTGRES="$(pinned postgres)"
+build_images() { # $1=版本号 $2=tag $3=要不要带第 2 条迁移 $4=web 的首页状态码
+  local c="$WORK/ctx-$1"
+  mkdir -p "$c/migrations/app" "$c/migrations/idm"
+  cat >"$c/app.conf" <<EOF
+events {}
+http { server { listen 8080;
+  location /api/ { default_type application/json; return 401 '{"code":"unauthorized","error":"stub"}'; }
+  location / { return 200 '$1'; } } }
+EOF
+  cat >"$c/web.conf" <<EOF
+events {}
+http { server { listen 3000; location / { return $4 '$1'; } } }
+EOF
+  printf '#!/bin/sh\nexec nginx -g "daemon off;"\n' >"$c/idm"
+  printf '#!/bin/sh\necho "rebuild_search stub"\n' >"$c/rebuild_search"
+  printf '#!/bin/sh\nexec curl -fsS -o /dev/null http://127.0.0.1:3000/\n' >"$c/node"
+  cat >"$c/migrations/app/0001_init.up.sql" <<'SQL'
+create table widgets (id int primary key, name text not null);
+create table outbox (id bigserial primary key, created_at timestamptz not null default now(), published_at timestamptz);
+SQL
+  echo 'drop table outbox; drop table widgets;' >"$c/migrations/app/0001_init.down.sql"
+  cat >"$c/migrations/idm/0001_init.up.sql" <<'SQL'
+create table users (id int primary key);
+create table tenant_members (user_id int);
+SQL
+  echo 'drop table tenant_members; drop table users;' >"$c/migrations/idm/0001_init.down.sql"
+  if [ "$3" = yes ]; then
+    echo "alter table widgets add column price int not null default 7;" >"$c/migrations/app/0002_price.up.sql"
+    echo "alter table widgets drop column price;" >"$c/migrations/app/0002_price.down.sql"
+  fi
+  # 照 sqlx migrate 的行为:跑没执行过的;库里有这个镜像不认识的编号就报错退出
+  cat >"$c/migrate.sh" <<'SH'
+#!/bin/sh
+set -eu
+action="${1:-run}"; only="${2:-}"
+for s in app idm; do
+  [ -z "$only" ] || [ "$only" = "$s" ] || continue
+  case "$s" in
+    app) export PGUSER=app_owner PGPASSWORD="$APP_DB_OWNER_PASSWORD" ;;
+    idm) export PGUSER=idm PGPASSWORD="$IDM_DB_PASSWORD" ;;
+  esac
+  q() { psql -X -qAt -v ON_ERROR_STOP=1 -h pg -d "$POSTGRES_DB" "$@"; }
+  q -c 'create table if not exists _sqlx_migrations (version bigint primary key, description text not null, installed_on timestamptz not null default now(), success boolean not null, checksum bytea not null, execution_time bigint not null)' 2>/dev/null
+  if [ "$action" = revert ]; then
+    v="$(q -c 'select max(version) from _sqlx_migrations')"
+    q -1 -f "$(ls migrations/$s/*.down.sql | grep "/0*${v}_")" -c "delete from _sqlx_migrations where version = $v"
+    continue
+  fi
+  for v in $(q -c 'select version from _sqlx_migrations'); do
+    ls migrations/$s/*.up.sql | grep -q "/0*${v}_" || { echo "migration $v was previously applied but is missing" >&2; exit 1; }
+  done
+  for f in migrations/$s/*.up.sql; do
+    v="$(basename "$f" | sed 's/^0*\([0-9]*\)_.*/\1/')"
+    [ -z "$(q -c "select 1 from _sqlx_migrations where version = $v")" ] || continue
+    q -1 -f "$f" -c "insert into _sqlx_migrations values ($v, 'x', now(), true, '', 0)"
+  done
+done
+SH
+  chmod +x "$c/idm" "$c/rebuild_search" "$c/node" "$c/migrate.sh"
+  docker build -q -t "$N-app:$2" -f - "$c" >/dev/null <<EOF
+FROM $NGINX
+COPY app.conf /etc/nginx/nginx.conf
+COPY idm rebuild_search /usr/local/bin/
+EOF
+  docker build -q -t "$N-web:$2" -f - "$c" >/dev/null <<EOF
+FROM $NGINX
+COPY web.conf /etc/nginx/nginx.conf
+COPY node /nodejs/bin/node
+EOF
+  docker build -q -t "$N-migrate:$2" -f - "$c" >/dev/null <<EOF
+FROM $POSTGRES
+WORKDIR /w
+COPY migrations migrations
+COPY migrate.sh /migrate.sh
+ENTRYPOINT ["/migrate.sh"]
+EOF
+}
+
+# ── 部署包(目录结构同 build.sh 打出来的)──────────────
+export ENV_PROD="$WORK/.env.prod" PROD_SECRETS="$WORK/secrets"
+make_pkg() { # $1=版本号 $2=镜像 tag
+  local p="$WORK/pkg-$1" f
+  rm -rf "$p"
+  mkdir -p "$p/keys" "$p/scripts"
+  for f in baserust/docker-compose.prod.yml deploy/prod/compose.web.yml; do
+    sed -E "s/\\$\{(APP|MIGRATE|WEB)_IMAGE_TAG:-latest\}/$2/" "$STACK/$f" >"$p/$(basename "$f")"
+  done
+  cp "$STACK/deploy/nginx.conf" "$p/"
+  cp "$ENV_PROD" "$p/.env"
+  cp "$PROD_SECRETS"/keys/* "$p/keys/"
+  cp "$PROD_SECRETS/seed.prod.toml" "$p/"
+  cp -R "$STACK/baserust/scripts/initdb" "$p/scripts/initdb"
+  cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$p/"
+  printf 'package: %s\nstack: %s\n' "$1" "$1" >"$p/VERSION"
+}
+deploy() { run "$1" env DEPLOY_DIR="$D" bash "$WORK/pkg-$2/deploy.sh"; }
+
+# ── 观察 ───────────────────────────────────────────────
+sql() { "${COMPOSE[@]}" exec -T pg sh -c 'psql -X -qAt -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"' sh "$1" </dev/null; }
+through_gateway() { "${COMPOSE[@]}" exec -T nginx curl -s -m 5 "http://127.0.0.1$1" </dev/null; }
+running() { echo "$(through_gateway /health) $(through_gateway /)"; }   # 「app 的版本 web 的版本」
+mc() { "${COMPOSE[@]}" exec -T minio sh -c 'mc alias set l http://127.0.0.1:9000 "$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null && '"$1" </dev/null; }
+put() { mc "printf %s '$2' | mc pipe -q l/content/$1 >/dev/null"; }
+get() { mc "mc cat l/content/$1" 2>/dev/null || echo missing; }
+cid() { "${COMPOSE[@]}" ps -q "$1"; }
+backups() { find "$BK" -mindepth 1 -maxdepth 1 -name '[0-9]*' -printf '%f\n' 2>/dev/null | { grep -E -e "$1" || true; } | sort; }
+BEFORE='-before-deploy$'; DAILY='^[0-9]+-[0-9]+$'
+last_backup() { backups "$1" | tail -n 1; }
+
+echo "▶ 准备(桩镜像、配置)"
+build_images v0 latest no 200
+build_images v1 t1 no 200
+(cd "$STACK" && bash scripts/prod/init.sh --name "$N" --port "$PORT" >/dev/null)
+printf 'BACKUP_TIME=off\nBACKUP_DIR=%s\nBACKUP_KEEP=2\n' "$BK" >>"$ENV_PROD"
+
+echo "▶ 1. 老部署(没有版本目录、:latest 镜像、没有 NGINX_BIND)升级"
+make_pkg old latest
+mkdir -p "$D"
+(cd "$WORK/pkg-old" && cp -R docker-compose.prod.yml compose.web.yml nginx.conf keys scripts seed.prod.toml VERSION "$D/" && grep -v '^NGINX_BIND=' .env >"$D/.env")
+run 0 "${COMPOSE[@]}" up -d --wait --wait-timeout 180
+check "老部署在跑" "v0 v0" "$(running)"
+sql "insert into app.widgets values (1, 'a'), (2, 'b');
+     insert into app.outbox (published_at) values (now() - interval '30 days'), (now() - interval '2 days'), (now())" >/dev/null
+put keep.txt hello
+sed -i '/^NGINX_BIND=/d' "$ENV_PROD"
+make_pkg v1 t1
+deploy 0 v1
+check "跑的是 v1" "v1 v1" "$(running)"
+check "升级前自动备份了库" 1 "$(backups "$BEFORE" | wc -l)"
+check "没有 NGINX_BIND 时保持绑所有网卡(没指定地址)" "" "$(docker inspect -f '{{(index (index .HostConfig.PortBindings "80/tcp") 0).HostIp}}' "$(cid nginx)")"
+check "提示端口和代理层数的风险" yes "$(out_has 'NGINX_BIND=127.0.0.1')"
+check "部署目录只给 root 进" 700 "$(stat -c %a "$D")"
+check "老部署存成了一版" yes "$(exists "$D/releases/old/.deployed")"
+check "存档里的镜像不再是 :latest" 0 "$(grep -vh '^ *#' "$D"/releases/old/*.yml | grep -c -- '-\(app\|migrate\|web\):latest' || true)"
+check "数据还在" "2 hello" "$(sql 'select count(*) from app.widgets') $(get keep.txt)"
+run 0 bash "$D/rollback.sh"
+check "退回老部署" "v0 v0" "$(running)"
+run 0 bash "$D/rollback.sh" v1
+check "指名再回到 v1" "v1 v1" "$(running)"
+
+echo "▶ 2 + 3. 带迁移、换了数据库密码和 JWT 密钥的升级"
+echo "NGINX_BIND=127.0.0.1" >>"$ENV_PROD"
+make_pkg v1b t1
+deploy 0 v1b
+check "NGINX_BIND=127.0.0.1 生效" "127.0.0.1" "$(docker inspect -f '{{(index (index .HostConfig.PortBindings "80/tcp") 0).HostIp}}' "$(cid nginx)")"
+pg_before="$(cid pg)"; idm_before="$(cid idm)"
+(cd "$STACK" && bash scripts/prod/init.sh --rotate jwt >/dev/null)
+make_pkg v1c t1
+deploy 0 v1c
+check "只换 JWT 密钥:idm 重建了" no "$([ "$idm_before" = "$(cid idm)" ] && echo yes || echo no)"
+check "只换 JWT 密钥:数据库没动" "$pg_before" "$(cid pg)"
+idm_before="$(cid idm)"
+deploy 0 v1c
+check "什么都没变再部署:idm 不重建" "$idm_before" "$(cid idm)"
+(cd "$STACK" && bash scripts/prod/init.sh --rotate db >/dev/null && bash scripts/prod/init.sh --rotate minio >/dev/null)
+build_images v2 t2 yes 200   # 用到时才建:部署成功后会清掉没有哪一版在用的自家镜像
+make_pkg v2 t2
+deploy 0 v2
+check "跑的是 v2" "v2 v2" "$(running)"
+check "迁移执行了" 7 "$(sql 'select max(price) from app.widgets')"
+pw="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$ENV_PROD")"
+check "超级用户的新密码生效" 1 "$("${COMPOSE[@]}" exec -T -e PGPASSWORD="$pw" pg sh -c 'psql -X -h "$(hostname -i | cut -d" " -f1)" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAt -c "select 1"' </dev/null)"
+check "换了 MinIO 账号,原来的文件还读得出" hello "$(get keep.txt)"
+check "旧版本只留最近 3 版" 3 "$(find "$D/releases" -mindepth 1 -maxdepth 1 -type d | wc -l)"
+check "清掉的版本,镜像一起删了" 0 "$(docker image ls -q --filter "reference=$N-app:latest" | wc -l)"
+
+run 1 bash "$D/rollback.sh"
+check "直接回滚被拦下:给出 revert 命令" yes "$(out_has 'migrate revert app   # 执行 1 次')"
+check "拦下之后 v2 照常在跑" "v2 v2" "$(running)"
+run 0 "${COMPOSE[@]}" stop app idm
+run 0 "${COMPOSE[@]}" run --rm --no-deps -T migrate revert app
+run 0 bash "$D/rollback.sh"
+check "revert 之后能退回 v1" "v1 v1" "$(running)"
+check "数据还在" 2 "$(sql 'select count(*) from app.widgets')"
+deploy 0 v2
+sql "insert into app.widgets values (3, 'after-upgrade')" >/dev/null
+run 0 bash "$D/rollback.sh" v1c --restore "$BK/$(last_backup "$BEFORE")"
+check "连库一起退:程序是 v1" "v1 v1" "$(running)"
+check "连库一起退:升级后写的行没了,新加的列也没了" "2 0" "$(sql "select (select count(*) from app.widgets) || ' ' || (select count(*) from information_schema.columns where table_name = 'widgets' and column_name = 'price')")"
+
+echo "▶ 4. 备份"
+put gone.txt bye
+run 0 bash "$D/backup.sh"
+first="$(last_backup "$DAILY")"
+check "文件也备份了" yes "$(exists "$BK/$first/minio/content/keep.txt/xl.meta")"
+check "备份目录只给 root 进" 700 "$(stat -c %a "$BK")"
+mc 'mc rm -q l/content/gone.txt >/dev/null'
+put new.txt new
+sleep 1
+run 0 bash "$D/backup.sh"
+second="$(last_backup "$DAILY")"
+check "没变的文件和上一份是同一份(硬链接)" "$(stat -c %i "$BK/$first/minio/content/keep.txt/xl.meta")" "$(stat -c %i "$BK/$second/minio/content/keep.txt/xl.meta")"
+check "删掉的文件:新的一份里没有,旧的一份里还在" "no yes" "$(exists "$BK/$second/minio/content/gone.txt") $(exists "$BK/$first/minio/content/gone.txt/xl.meta")"
+sleep 1
+run 0 bash "$D/backup.sh" --db-only --tag manual
+before="$(backups . | tr '\n' ' ')"
+run 0 "${COMPOSE[@]}" stop pg
+run 1 bash "$D/backup.sh"
+run 0 "${COMPOSE[@]}" start pg
+check "数据库没在跑:备份失败,已有的一份没少,没有半成品" "$before 0" "$(backups . | tr '\n' ' ') $(find "$BK" -maxdepth 1 -name '.partial-*' | wc -l)"
+until sql 'select 1' >/dev/null 2>&1; do sleep 0.5; done
+sql "create table app.broken (x int)" >/dev/null
+sleep 1
+run 0 bash "$D/backup.sh"
+check "日常备份只留 2 份,最旧的清掉" "$second $(last_backup "$DAILY") " "$(backups "$DAILY" | tr '\n' ' ')"
+check "别的类别不受影响" 1 "$(backups '-manual$' | wc -l)"
+
+echo "▶ 5. 破坏 → 恢复"
+good="$BK/$(last_backup "$DAILY")"
+sql "truncate app.widgets; drop table app.broken; insert into app.outbox (published_at) values (now())" >/dev/null
+mc 'mc rm -q l/content/keep.txt >/dev/null'
+put late.txt late
+touch "$D/data/nats/marker"
+cp -a "$good" "$WORK/bad"
+printf 'x' | dd of="$WORK/bad/db.dump" bs=1 seek=2000 conv=notrunc status=none
+app_before="$(cid app)"
+run 1 bash "$D/restore.sh" "$WORK/bad" --yes
+check "损坏的备份被拒" yes "$(out_has '校验和不对')"
+run 1 bash "$D/restore.sh" "$good"
+check "没输入项目名确认:不动" yes "$(out_has '没确认')"
+check "拒绝之后服务还在跑,没重启过" "$app_before v1 v1" "$(cid app) $(running)"
+run 0 bash "$D/restore.sh" "$good" --yes
+check "库回到备份那一刻" "2 0" "$(sql "select (select count(*) from app.widgets) || ' ' || (select count(*) from app.broken)")"
+check "文件回到备份那一刻" "hello new missing" "$(get keep.txt) $(get new.txt) $(get late.txt)"
+check "JetStream 清空了" no "$(exists "$D/data/nats/marker")"
+check "最近 7 天发布过的事件改回未发布,更早的不动" "2 1" "$(sql "select count(*) filter (where published_at is null) || ' ' || count(*) filter (where published_at is not null) from app.outbox")"
+check "恢复前的旧数据留着" "t yes" "$(sql "select count(*) = 1 from pg_database where datname like '%_before_restore'") $(exists "$D/data/minio.before-restore")"
+check "服务起来了" "v1 v1" "$(running)"
+run 0 bash "$D/restore.sh" --list
+check "能列出备份" yes "$(out_has "$good")"
+
+echo "▶ 6. 缺镜像的包、起不来的版本"
+make_pkg vmissing nosuchtag
+app_before="$(cid app)"
+deploy 1 vmissing
+check "缺镜像:说明缺哪个" yes "$(out_has "本机缺镜像.*$N-app:nosuchtag")"
+check "缺镜像:现有服务没动" "$app_before v1c" "$(cid app) $(cat "$D/releases/.current")"
+build_images v3 t3 yes 500
+make_pkg v3 t3
+deploy 1 v3
+check "首页 500 的版本:部署失败,提示怎么退" yes "$(out_has 'rollback.sh')"
+run 0 "${COMPOSE[@]}" run --rm --no-deps -T migrate revert app
+run 0 bash "$D/rollback.sh"
+check "退回上一个好的版本" "v1 v1" "$(running)"
+
+echo "▶ 7. 换服务器:导出 → 导入"
+cp "$STACK"/scripts/prod/migrate-*.sh "$WORK/"
+run 0 env MIGRATE_OUT="$WORK/migrate" bash "$WORK/migrate-export.sh" "$D"
+check "导出后服务保持停止" "" "$(cid app)"
+mv "$WORK/migrate/$N-data.tar" "$WORK/"
+run 0 "${COMPOSE[@]}" up -d --wait --wait-timeout 180
+sql "truncate app.widgets" >/dev/null
+mc 'mc rm -q l/content/keep.txt >/dev/null'
+run 0 bash "$WORK/migrate-import.sh" "$D"
+check "导入后数据回来了" "2 hello v1 v1" "$(sql 'select count(*) from app.widgets') $(get keep.txt) $(running)"
+
+echo
+if [ "$fails" -gt 0 ]; then echo "❌ $fails 项不通过"; exit 1; fi
+echo "✅ 全部通过"

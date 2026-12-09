@@ -9,10 +9,14 @@
 #   ./scripts/prod/init.sh --force                 覆盖已有的(⚠️ 换了密码 / 密钥,已部署的服务器要重新部署)
 #   ./scripts/prod/init.sh --add-missing           升级用:把模板里新加、.env.prod 还没有的配置项补进去
 #                                                  (CHANGE-ME 换成随机密码),已有的值一个都不动
+#   ./scripts/prod/init.sh --rotate jwt|db|minio   只换这一类密钥,别的不动;之后重新打包部署就生效
+#                                                  jwt:所有人要重新登录;db:全部数据库账号(含超级用户);minio:对象存储账号
 #
 #   --name    项目名:compose 项目名、服务器目录 /opt/<名字>/prod、部署包文件名都用它。
 #             同一台服务器部署多个项目时,项目名和端口都要不同。
 #   --port    服务器上 nginx 对外的端口(前面一般还有 1Panel / LB 负责 HTTPS 和域名)
+#   --bind    nginx 端口绑在服务器的哪个地址。缺省 127.0.0.1:外层代理(1Panel)就在这台服务器上,公网连不到这个端口。
+#             外层代理在另一台机器 → 内网网卡地址;前面没有代理、直接对外 → 0.0.0.0(同时把 TRUSTED_PROXY_HOPS 设成 1)
 #   --domain  前端域名,写进 CORS 白名单(前后端同源时可不填)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -21,22 +25,28 @@ die() { echo "❌ $*" >&2; exit 1; }
 
 NAME=baserust
 PORT=80
+BIND=127.0.0.1
 DOMAIN=
 FORCE=
 ADD_MISSING=
+ROTATE=
 while [ $# -gt 0 ]; do
   case "$1" in
     --name) NAME="${2:?--name 后面要跟项目名}"; shift 2 ;;
     --port) PORT="${2:?--port 后面要跟端口}"; shift 2 ;;
+    --bind) BIND="${2:?--bind 后面要跟地址}"; shift 2 ;;
     --domain) DOMAIN="${2:?--domain 后面要跟域名}"; shift 2 ;;
     --force) FORCE=1; shift ;;
     --add-missing) ADD_MISSING=1; shift ;;
+    --rotate) ROTATE="${2:?--rotate 后面要跟 jwt / db / minio}"; shift 2 ;;
     -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     *) die "不认识的参数 $1(用 --help 看用法)" ;;
   esac
 done
 [[ "$NAME" =~ ^[a-z][a-z0-9-]*$ ]] || die "项目名只能用小写字母、数字和横线,且以字母开头:$NAME"
 [[ "$PORT" =~ ^[0-9]+$ ]] || die "端口不是数字:$PORT"
+[[ "$BIND" =~ ^[0-9]+(\.[0-9]+){3}$ ]] || die "--bind 要是 IPv4 地址:$BIND"
+[ -z "$ROTATE" ] || [ -z "$FORCE$ADD_MISSING" ] || die "--rotate 不能和 --force / --add-missing 一起用"
 
 ENV_OUT="${ENV_PROD:-.env.prod}"
 SECRETS="${PROD_SECRETS:-prod-secrets}"
@@ -46,6 +56,41 @@ SEED_TEMPLATE=baserust/seed.prod.toml.example
 command -v openssl >/dev/null || die "需要 openssl"
 
 rand() { openssl rand -hex "${1:-24}"; }
+gen_jwt_keys() {
+  mkdir -p "$SECRETS/keys"
+  openssl genpkey -algorithm ed25519 -out "$SECRETS/keys/prod-ed25519.pem" 2>/dev/null
+  openssl pkey -in "$SECRETS/keys/prod-ed25519.pem" -pubout -out "$SECRETS/keys/prod-ed25519.pub.pem"
+  chmod 600 "$SECRETS/keys/prod-ed25519.pem"
+}
+
+# ── 分项轮换 ───────────────────────────────────────────
+if [ -n "$ROTATE" ]; then
+  [ -f "$ENV_OUT" ] || die "$ENV_OUT 不存在:还没生成过配置"
+  case "$ROTATE" in
+    jwt) gen_jwt_keys; echo "✅ 换了 JWT 密钥对($SECRETS/keys/)。部署后所有人要重新登录" ;;
+    db|minio)
+      trap 'rm -f "$ENV_OUT.tmp"' EXIT
+      new_user="minio$(rand 8)"; new_secret="$(rand 24)"
+      changed=()
+      while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"; key="${line%%=*}"
+        case "$ROTATE:$line" in
+          db:POSTGRES_PASSWORD=*|db:*_DB_PASSWORD=*|db:*_DB_OWNER_PASSWORD=*|db:*_DB_SYSTEM_PASSWORD=*) [[ "$key" = \#* ]] || { line="$key=$(rand 24)"; changed+=("$key"); } ;;
+          # MinIO 的 root 账号和 app 用的 S3 凭据必须是同一对
+          minio:MINIO_USER=*|minio:S3_ACCESS_KEY=*) line="$key=$new_user"; changed+=("$key") ;;
+          minio:MINIO_PASSWORD=*|minio:S3_SECRET_KEY=*) line="$key=$new_secret"; changed+=("$key") ;;
+        esac
+        printf '%s\n' "$line"
+      done <"$ENV_OUT" >"$ENV_OUT.tmp"
+      [ "${#changed[@]}" -gt 0 ] || die "$ENV_OUT 里没有要换的项"
+      mv -f "$ENV_OUT.tmp" "$ENV_OUT"
+      chmod 600 "$ENV_OUT"
+      echo "✅ 换了 ${#changed[@]} 项:${changed[*]}" ;;
+    *) die "--rotate 只认 jwt / db / minio:$ROTATE" ;;
+  esac
+  echo "  下一步:重新打包部署(./scripts/prod/build.sh)。部署期间会有短暂中断(旧进程还拿着旧密码)"
+  exit 0
+fi
 
 # ── 升级:只补缺的配置项 ───────────────────────────────
 # 底座加了新配置(如多租户拆出的 owner / system 数据库账号),老的 .env.prod 里没有;--force 会把全部
@@ -55,6 +100,7 @@ if [ -n "$ADD_MISSING" ]; then
   [ -f "$ENV_OUT" ] || die "$ENV_OUT 不存在:首次生成不要加 --add-missing"
   added=()
   lines=()
+  review=()   # 按原来的行为补上、建议看一眼要不要改的
   while IFS= read -r line || [ -n "$line" ]; do
     line="${line%$'\r'}"
     [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
@@ -66,6 +112,10 @@ if [ -n "$ADD_MISSING" ]; then
     esac
     case "$line" in
       *=CHANGE-ME*) lines+=("$key=$(rand 24)") ;;
+      # 这两项的模板值会改变已经在跑的部署:绑回环,「nginx 直接对公网」「外层代理在另一台机器」的就断站;开限流,
+      # TRUSTED_PROXY_HOPS 配小了的会所有人共用一个限流键。补成「和没有这一行时一样」,要不要改由人看过再定。
+      NGINX_BIND=*) lines+=("NGINX_BIND="); review+=("NGINX_BIND") ;;
+      RATE_LIMIT_ENABLED=*) lines+=("RATE_LIMIT_ENABLED=false"); review+=("RATE_LIMIT_ENABLED") ;;
       *) lines+=("$line") ;;
     esac
     added+=("$key")
@@ -81,6 +131,12 @@ if [ -n "$ADD_MISSING" ]; then
   } >> "$ENV_OUT"
   chmod 600 "$ENV_OUT"
   echo "✅ 补上了 ${#added[@]} 项:${added[*]}"
+  for key in ${review[@]+"${review[@]}"}; do
+    case "$key" in
+      NGINX_BIND) echo "  看一眼 NGINX_BIND:先留空(绑所有网卡,和原来一样)。外层代理(1Panel)就在同一台服务器上的,改成 127.0.0.1 更安全" ;;
+      RATE_LIMIT_ENABLED) echo "  看一眼 RATE_LIMIT_ENABLED:先补成 false(和原来一样)。确认 TRUSTED_PROXY_HOPS 和实际代理层数一致后,建议改成 true" ;;
+    esac
+  done
   echo "  下一步:重新打包部署(./scripts/prod/build.sh),deploy.sh 会在迁移前建好新账号"
   exit 0
 fi
@@ -108,6 +164,8 @@ echo "▶ 生成 $ENV_OUT"
     key="${line%%=*}"
     case "$line" in
       NGINX_PORT=*) echo "NGINX_PORT=$PORT" ;;
+      NGINX_BIND=*) echo "NGINX_BIND=$BIND" ;;
+      TRUSTED_PROXY_HOPS=*) if [ "$BIND" = 0.0.0.0 ]; then echo "TRUSTED_PROXY_HOPS=1"; else echo "$line"; fi ;;
       CORS_ALLOWED_ORIGINS=*) [ -n "$DOMAIN" ] && echo "CORS_ALLOWED_ORIGINS=https://$DOMAIN" || echo "$line" ;;
       MINIO_USER=*|S3_ACCESS_KEY=*) echo "$key=$MINIO_KEY" ;;
       MINIO_PASSWORD=*|S3_SECRET_KEY=*) echo "$key=$MINIO_SECRET" ;;
@@ -123,10 +181,7 @@ mv -f "$ENV_OUT.tmp" "$ENV_OUT"
 chmod 600 "$ENV_OUT"
 
 echo "▶ 生成 JWT 密钥对 $SECRETS/keys/"
-mkdir -p "$SECRETS/keys"
-openssl genpkey -algorithm ed25519 -out "$SECRETS/keys/prod-ed25519.pem" 2>/dev/null
-openssl pkey -in "$SECRETS/keys/prod-ed25519.pem" -pubout -out "$SECRETS/keys/prod-ed25519.pub.pem"
-chmod 600 "$SECRETS/keys/prod-ed25519.pem"
+gen_jwt_keys
 
 echo "▶ 生成超管账号 $SECRETS/seed.prod.toml"
 ADMIN_PW="$(rand 12)"
@@ -139,7 +194,10 @@ chmod 600 "$SECRETS/seed.prod.toml"
 
 echo
 echo "✅ 生产配置已生成(都在 .gitignore 里)"
-echo "  项目名 $NAME,服务器目录 /opt/$NAME/prod,nginx 端口 $PORT"
+echo "  项目名 $NAME,服务器目录 /opt/$NAME/prod,nginx 监听 $BIND:$PORT"
+if [ "$BIND" = 0.0.0.0 ]; then
+  echo "  nginx 直接对外:TRUSTED_PROXY_HOPS 已设成 1。前面其实还有代理的话改回 2,并用云安全组挡住公网直连这个端口"
+fi
 echo "  超管账号:superadmin / $ADMIN_PW   ← 只显示这一次,记下来;首次登录后在后台改掉"
-echo "  ⚠️ 备份 .env.prod 和 prod-secrets/:丢了 MinIO 凭据就读不出已存的文件,换了 JWT 密钥所有人要重新登录"
+echo "  ⚠️ 备份 .env.prod 和 prod-secrets/:包里的密码和密钥都从这里来,丢了只能全部换一遍"
 echo "  下一步:./scripts/prod/build.sh --all"

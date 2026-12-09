@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# deploy.sh / backup.sh / restore.sh / rollback.sh 共用的函数。只被 source,不单独执行;调用方已 set -euo pipefail。
+# 部署时和那几个脚本一起装到部署目录。除 die / step / env_of 外,都要先在部署目录里调 load_project。
+
+die() { echo "❌ $*" >&2; exit 1; }
+step() { echo; echo "▶ $*"; }
+
+# 取 .env 里的值,和 compose 读到的一致:去掉回车(Windows 上手改过)、不带引号时的行内注释和尾部空白、成对的引号。
+env_of() { # $1=键 $2=文件(缺省 .env)
+  sed -n "s/^$1=//p" "${2:-.env}" | tail -n 1 | tr -d '\r' \
+    | sed -e '/^["'\'']/!s/[[:space:]]\{1,\}#.*$//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
+}
+
+need_root_and_docker() {
+  [ "$(id -u)" -eq 0 ] || die "要用 root 执行"
+  docker info >/dev/null 2>&1 || die "用不了 docker:docker 服务在跑吗?"
+}
+
+# 当前目录是部署目录:设 NAME(compose 项目名)、COMPOSE(命令)、COMPOSE_HINT(打印给人照抄的写法)。
+load_project() {
+  local f
+  for f in .env docker-compose.prod.yml compose.web.yml; do [ -f "$f" ] || die "$PWD 不是部署目录(缺 $f)"; done
+  NAME="$(env_of COMPOSE_PROJECT_NAME)"
+  [ -n "$NAME" ] || die "$PWD/.env 里没有 COMPOSE_PROJECT_NAME"
+  COMPOSE=(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml)
+  COMPOSE_HINT="docker compose -p $NAME -f docker-compose.prod.yml -f compose.web.yml"
+}
+
+start_pg() {
+  "${COMPOSE[@]}" up -d --wait --wait-timeout 120 pg || { "${COMPOSE[@]}" logs --tail=50 pg; die "数据库起不来"; }
+}
+
+# 以超级用户跑标准输入里的 SQL,每行一条结果,出错即停。$1=库名(缺省 POSTGRES_DB)
+# shellcheck disable=SC2120  # 参数由 restore.sh 传
+pg_sql() {
+  "${COMPOSE[@]}" exec -T pg sh -c \
+    'exec psql -X -q -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "${1:-$POSTGRES_DB}" -v idm="${IDM_DB_USER:-idm}"' sh "$@"
+}
+
+# 每张业务表的精确行数,每行「schema.表|行数」。备份时记下、恢复后逐表核对。
+# shellcheck disable=SC2034  # backup.sh / restore.sh 用
+COUNT_TABLES_SQL="
+select format('select %L, count(*) from %I.%I', table_schema || '.' || table_name, table_schema, table_name)
+from information_schema.tables
+where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')
+order by 1 \\gexec"
+
+# ── 版本目录 ───────────────────────────────────────────
+# releases/<包名>/ 存每一版的配置(compose、.env、nginx、密钥、建库脚本、VERSION,不含镜像);compose 里自家镜像的 tag 是
+# 那一版的指纹,所以换回一份配置就是换回一版程序。.current 记当前是哪一版;目录里有 .deployed 的是部署成功过的。
+RELEASES=releases
+KEEP_RELEASES="${DEPLOY_KEEP_RELEASES:-3}"   # 连当前这版在内留几版
+RELEASE_FILES=(docker-compose.prod.yml compose.web.yml nginx.conf VERSION .env seed.prod.toml)
+
+# 把一套配置从 $1 复制到 $2(部署包 → 版本目录、版本目录 → 部署目录)。
+copy_release() {
+  local f
+  mkdir -p "$2/keys" "$2/scripts/initdb"
+  for f in "${RELEASE_FILES[@]}"; do cp "$1/$f" "$2/$f"; done
+  cp "$1/keys/prod-ed25519.pem" "$1/keys/prod-ed25519.pub.pem" "$2/keys/"
+  # 不能删了目录重建:pg 容器挂载的是这个目录本身,删掉后容器里看到的是已删除的旧目录(空的)。只换里面的文件。
+  find "$2/scripts/initdb" -mindepth 1 -delete
+  cp -R "$1/scripts/initdb/." "$2/scripts/initdb/"
+  chmod 600 "$2/.env" "$2/seed.prod.toml" "$2/keys/prod-ed25519.pem"
+}
+
+# 把 releases/$1 装成当前版本。
+install_release() {
+  copy_release "$RELEASES/$1" .
+  echo "$1" >"$RELEASES/.current"
+  mkdir -p data/postgres data/minio data/nats
+  # app / idm 容器以 uid 10001 运行:私钥和超管账号文件只给它读,公钥谁都能读。
+  chown 10001:10001 keys/prod-ed25519.pem seed.prod.toml
+  chmod 644 keys/prod-ed25519.pub.pem nginx.conf
+  chmod -R a+rX scripts/initdb   # pg 容器的 initdb 要读
+  # 要可执行:不可执行的 .sh 会被 initdb 入口 source 进它自己的 shell(set -eu 会带进去),可执行的才单独跑。
+  chmod a+x scripts/initdb/*.sh
+  load_project
+}
+
+current_release() { cat "$RELEASES/.current" 2>/dev/null || true; }
+
+# 部署成功过的版本,新的在前。
+good_releases() {
+  local d
+  for d in "$RELEASES"/*/; do
+    if [ -e "$d.deployed" ]; then echo "$(stat -c %Y "$d.deployed") $(basename "$d")"; fi
+  done | sort -rn | cut -d' ' -f2-
+}
+
+# 某一版的 compose 用到的全部镜像。$1=配置目录
+release_images() {
+  docker compose -p "$NAME" --project-directory "$1" -f "$1/docker-compose.prod.yml" -f "$1/compose.web.yml" config --images | sort -u
+}
+
+# 镜像都在本机才动手:缺一个就停在这里,不等到换了一半才发现,也不去连 Docker Hub。$1=配置目录 $2=缺了怎么办
+require_images() {
+  local images img missing=()
+  images="$(release_images "$1")" || die "compose 配置解析失败($1)"
+  for img in $images; do docker image inspect "$img" >/dev/null 2>&1 || missing+=("$img"); done
+  [ "${#missing[@]}" -eq 0 ] || die "本机缺镜像:${missing[*]}
+   $2"
+}
+
+# 部署成功后的收尾:记下这一版可用,多出来的旧版本连同它们的自家镜像一起删掉。
+# 只按名字删本项目的镜像,不用 docker image prune(那是全机范围的,会清掉同机别的项目的镜像)。
+# 第三方镜像不删:同机别的项目可能在用。
+finish_release() {
+  local cur keep name repo img used
+  cur="$(current_release)"
+  touch "$RELEASES/$cur/.deployed"
+  # 没部署成功过的(中途失败的包)不占名额,直接清掉
+  keep=" $cur $({ good_releases | grep -vxF "$cur" || true; } | awk -v n="$((KEEP_RELEASES - 1))" 'NR <= n' | tr '\n' ' ') "
+  for name in "$RELEASES"/*/; do
+    name="$(basename "$name")"
+    case "$keep" in *" $name "*) ;; *) rm -rf "${RELEASES:?}/$name" ;; esac
+  done
+  used="$(for name in $keep; do release_images "$RELEASES/$name"; done)" || return 0
+  for repo in "$NAME-app" "$NAME-migrate" "$NAME-web"; do
+    docker image ls --format '{{.Repository}}:{{.Tag}}' "$repo" | while read -r img; do
+      grep -qxF "$img" <<<"$used" || docker image rm "$img" >/dev/null 2>&1 || true
+    done
+  done
+}
+
+# ── 起服务 ─────────────────────────────────────────────
+# 库是不是多租户之前的结构(idm 里有账号表、还没有成员关系表)。看结构,不看 search 读模型是不是空的 ——
+# 服务一起来投影器就会往成员索引写行(有人注册、seed 加成员),「空表」判据就失效了。
+REBUILD_MARK=.pending-rebuild-search
+is_single_tenant_db() {
+  [ "$(pg_sql <<'SQL'
+select to_regclass(format('%I.users', :'idm')) is not null
+   and to_regclass(format('%I.tenant_members', :'idm')) is null;
+SQL
+  )" = t ]
+}
+
+# 从多租户之前的版本升级:先停 app / idm 并留标记。
+#   - 迁移(开 RLS、改属主)期间旧版本还在服务的话,读到空、写入被拒,还会注册出没有组织成员关系的账号
+#     (旧版本不建成员关系,回填之后也补不上)。后面的 up 会把它们以新版本拉起来。
+#   - 标记让服务起来后跑一次 rebuild_search,成功才删;中途失败标记留着,下次部署接着回填(那时库已经是新结构,
+#     靠结构判断不出来了)。
+stop_if_single_tenant() {
+  is_single_tenant_db || return 0
+  echo "  从多租户之前的版本升级:先停 app / idm(迁移完成、新版本起来之前不对外服务),部署完回填 search 读模型"
+  : >"$REBUILD_MARK"
+  "${COMPOSE[@]}" stop app idm || die "停 app / idm 失败"
+}
+
+# 迁移之前把数据库账号对齐到 .env(.env 是密码的唯一来源)。可重复执行。
+prepare_roles() {
+  # 脚本从标准输入喂进去,不依赖 pg 容器里的挂载(升级时挂载可能还是旧内容)。
+  # 00:各 schema 的 role。initdb 只在空卷首次启动时跑;老卷上后来新加的 schema(如 ops)靠这一步补上。
+  "${COMPOSE[@]}" exec -T pg bash -s < scripts/initdb/00-roles-schemas.sh 2>&1 \
+    | { grep -Ev '^(NOTICE|ALTER ROLE|CREATE SCHEMA)' || true; } | sed 's/^/  /' || die "补齐 role 失败"
+  # 10:多租户账号拆分(**必须在迁移之前**):app / content / search 各拆成 owner(迁移、拥有表)/ 运行时(只有 DML,
+  # 受 RLS 约束)/ system(BYPASSRLS)。老库里表归运行时账号,这里转给 owner;数据不动。
+  "${COMPOSE[@]}" exec -T pg bash -s < scripts/initdb/10-tenancy-roles.sh 2>&1 \
+    | { grep -Ev '^(NOTICE|BEGIN|COMMIT|ALTER |CREATE (SCHEMA|ROLE|TABLE)|GRANT|REVOKE)' || true; } | sed 's/^/  /' || die "拆分数据库账号失败"
+  # 超级用户的密码:postgres 镜像只在建库时设它,之后改了 .env 不会生效(容器内走本地 trust,看不出来)。
+  "${COMPOSE[@]}" exec -T pg sh -c \
+    'psql -X -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v pw="$POSTGRES_PASSWORD"' <<'SQL' || die "重设数据库超级用户密码失败"
+select format('alter role %I with password %L', current_user, :'pw') where :'pw' <> '' \gexec
+SQL
+}
+
+# 单文件挂载的配置(nginx.conf、密钥、超管账号):内容变了 compose 看不出来,不会重建容器、新配置就不生效。
+# 所以自己记下上次部署成功时的指纹,变了就重建用到它的服务。
+MOUNT_STAMP=.deployed-mounts.sha256
+mount_stamps() {
+  echo "nginx $(sha256sum <nginx.conf | cut -d' ' -f1)"
+  echo "app $(sha256sum <keys/prod-ed25519.pub.pem | cut -d' ' -f1)"
+  echo "idm $(cat keys/prod-ed25519.pem keys/prod-ed25519.pub.pem seed.prod.toml | sha256sum | cut -d' ' -f1)"
+}
+
+up_or_die() {
+  "${COMPOSE[@]}" up -d --remove-orphans --wait --wait-timeout 300 "$@" && return 0
+  "${COMPOSE[@]}" ps -a
+  "${COMPOSE[@]}" logs --tail=80 migrate app idm web nginx || true
+  die "启动失败(上面是状态和日志)${START_FAILED_HINT:-}"
+}
+
+# 起整栈(迁移是一次性任务,app / idm 等它完成),等健康检查,回填读模型,最后经网关真的请求一遍。
+start_stack() {
+  local svc id stamps changed=() recreate=()
+  declare -A before
+  stamps="$(mount_stamps)"
+  for svc in nginx app idm; do
+    grep -qxF "$(grep "^$svc " <<<"$stamps")" "$MOUNT_STAMP" 2>/dev/null || changed+=("$svc")
+    before[$svc]="$("${COMPOSE[@]}" ps -aq "$svc" 2>/dev/null || true)"
+  done
+  id="${before[nginx]}"
+  # nginx 部署前就起不来(挂载指着已经不在的旧文件之类)时,up 只会把同一个容器再拉起来,要重建。正常停掉的(exited)不用
+  case "$([ -z "$id" ] || docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" in ""|running|exited) ;; *) changed+=(nginx) ;; esac
+
+  step "启动全部服务,等健康检查"
+  up_or_die
+  # up 已经重建过的(镜像、环境变量也变了)挂的就是新内容,不用再来一次
+  for svc in $(printf '%s\n' ${changed[@]+"${changed[@]}"} | sort -u); do
+    id="${before[$svc]}"
+    if [ -n "$id" ] && [ "$("${COMPOSE[@]}" ps -aq "$svc")" = "$id" ]; then recreate+=("$svc"); fi
+  done
+  if [ "${#recreate[@]}" -gt 0 ]; then
+    echo "  重建 ${recreate[*]}(挂载的配置有变化,或之前没在跑)"
+    up_or_die --force-recreate --no-deps "${recreate[@]}"
+  fi
+  rebuild_search_if_needed
+  check_gateway
+  echo "$stamps" >"$MOUNT_STAMP"
+}
+
+# 从多租户之前的版本升级时,search 迁移 0003 建出的租户成员索引是空的(账号目录也只有旧投影的内容),投影器只处理
+# 之后的新事件:要用 rebuild_search 从 idm + profile 的当前状态全量回填一次(幂等;投影漂移时也可以手动跑)。
+# 用 docker-compose.prod.yml 里专门的一次性服务 rebuild-search(同一镜像):它单独拿 idm / app / search 三个库的
+# 地址和账号。不能借 app 服务的环境跑 —— 常驻的 app 容器里没有 idm、search 的密码(最小权限)。
+rebuild_search_if_needed() {
+  step "search 读模型"
+  if [ ! -e "$REBUILD_MARK" ] && [ "${DEPLOY_REBUILD_SEARCH:-}" != 1 ]; then
+    echo "  不需要回填,跳过(要强制回填:DEPLOY_REBUILD_SEARCH=1)"
+    return 0
+  fi
+  echo "  回填账号目录 / 成员索引(rebuild_search)"
+  "${COMPOSE[@]}" run --rm --no-deps -T rebuild-search 2>&1 | sed 's/^/  /' \
+    || die "rebuild_search 失败(服务已启动,但后台成员列表 / 账号列表可能缺人)。排查后重新部署会自动再跑;
+  也可以在 $PWD 手动跑(成功后删掉 $PWD/$REBUILD_MARK):
+  $COMPOSE_HINT run --rm --no-deps -T rebuild-search"
+  rm -f "$REBUILD_MARK"
+}
+
+# 健康检查各看各的容器;这里从 nginx 往里走一遍整条链路(app、idm、前端),上游不通、分流配错都在这里露馅。
+check_gateway() {
+  local path code i
+  step "经网关请求一遍"
+  for path in /health / /api/v1/frontend/auth/me; do
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      code="$("${COMPOSE[@]}" exec -T nginx curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1$path" </dev/null || true)"
+      case "$path $code" in
+        "/api/"*" 401") break ;;                       # 没登录:idm 应答了
+        "/api/"*) ;;
+        *" 2"??|*" 3"??) break ;;
+      esac
+      code=
+      [ "$i" = 10 ] || sleep 1
+    done
+    if [ -z "$code" ]; then
+      "${COMPOSE[@]}" logs --tail=40 nginx app idm web || true
+      die "经 nginx 请求 $path 不通(容器都报健康,但链路不通):看上面的日志${START_FAILED_HINT:-}"
+    fi
+    echo "  ✓ $path → $code"
+  done
+}
+
+# ── JetStream ──────────────────────────────────────────
+# 库换成另一个时间点之后,NATS 里的 JetStream 数据必须作废:里面还有「那个时间点之后」的事件,会被投影器写进读模型;
+# 而发件箱(outbox 表)的编号退回去重新分配,和那些事件的编号撞在一起。
+# 它不用备份,能从库里重建:发件箱的行发布后只盖 published_at,再留 7 天才清理,和流的保留时长一样 —— 流里有的,
+# 备份的发件箱里都有。清空之后把最近 7 天发布过的行改回「没发布」(没发布的不会被清理),relay 会按原顺序重发一遍;底座的消费者都按编号去重,重复收到没有副作用。
+# 这样「已发布、下游还没消费」的事件也不会丢。项目自己加的消费者同样要能重复收(JetStream 本来就是至少一次)。
+reset_jetstream() {
+  "${COMPOSE[@]}" stop nats || die "停 nats 失败"
+  mkdir -p data/nats
+  find data/nats -mindepth 1 -delete
+  pg_sql <<'SQL' || die "重置发件箱失败"
+select format('update %1$I.outbox set published_at = null where published_at > (select max(greatest(created_at, published_at)) from %1$I.outbox) - interval ''7 days''', table_schema)
+from information_schema.columns where table_name = 'outbox' and column_name = 'published_at' \gexec
+SQL
+}

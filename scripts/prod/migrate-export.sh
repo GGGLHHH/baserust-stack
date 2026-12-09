@@ -7,7 +7,9 @@
 # ⚠️ 会停掉 app / idm / web / nginx 并保持停止(网站从这时起不可用),保证导出的是一致的数据。
 #    搬迁失败要回滚:进项目目录执行 docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml up -d
 # 产出:/opt/<项目名>-migrate/<项目名>-data.tar(数据库整库 + 各表行数 + MinIO 文件)。
-# 不导出 NATS:里面只有已经落库的事件的副本,发件箱表才是源头。
+# 不导出 NATS:JetStream 里的事件都来自发件箱表,两边都只留 7 天;新服务器导入时清空 JetStream、让发件箱把这 7 天的
+# 重发一遍,「已发布、下游还没消费」的也就不会丢。
+# 本脚本单独拿到旧服务器上用,不依赖部署目录里的其他脚本(旧服务器上可能还是没有它们的老版本)。
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 
@@ -29,7 +31,7 @@ NAME="$(env_of COMPOSE_PROJECT_NAME)"
 [ -n "$NAME" ] || die "$DIR/.env 里没有 COMPOSE_PROJECT_NAME"
 PGU="$(env_of POSTGRES_USER)"; PGD="$(env_of POSTGRES_DB)"
 COMPOSE=(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml)
-OUT_DIR="/opt/$NAME-migrate"
+OUT_DIR="${MIGRATE_OUT:-/opt/$NAME-migrate}"
 OUT="$OUT_DIR/$NAME-data.tar"
 
 need_kb=$(( $(du -sk data/postgres data/minio | awk '{ s += $1 } END { print s }') * 2 ))
@@ -61,6 +63,7 @@ tar -C data -cf "$WORK/minio.tar" minio
 "${COMPOSE[@]}" start minio
 echo "  $(du -h "$WORK/minio.tar" | cut -f1)"
 
+(cd "$WORK" && sha256sum db.dump counts.txt minio.tar >SHA256SUMS)
 cp VERSION "$WORK/VERSION" 2>/dev/null || true
 date '+%Y-%m-%d %H:%M:%S %z' > "$WORK/exported_at"
 tar -C "$WORK" -cf "$OUT.tmp" .

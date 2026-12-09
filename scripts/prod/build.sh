@@ -9,11 +9,13 @@
 # 产物(都在 prod/,已在 .gitignore):
 #   <项目名>-deploy_<时间>.run   部署包:生产配置 + 密钥 + deploy.sh,不含镜像。每次都重新生成
 #   images/<镜像>.tar.gz         每个镜像一个文件,文件名固定,新导出的覆盖旧的
-#   images/<镜像>.id             上次导出时的镜像 ID,用来判断下次有没有变化
+#   images/<镜像>.id             上次导出的镜像名(带 tag)和镜像 ID,用来判断下次有没有变化
+#   sourcemaps/<前端版本>/        浏览器端的 sourcemap,还原线上前端错误的调用栈用;只留在本机,不进部署包
 #   update/                      这次要传到服务器的全部东西:这次的 .run + 这次新导出的镜像(硬链接,不多占磁盘)
 #   migrate-export.sh / migrate-import.sh   换服务器时的数据迁移脚本
 # 升级时把 update/ 整个传到服务器的一个空目录,进去执行 bash <项目名>-deploy_<时间>.run。
-# 第三方镜像(postgres / nginx / minio / nats)也一起导出:服务器不用连 Docker Hub。
+# 自家镜像的 tag 是镜像 ID 的前 12 位,打包时写进包里的 compose:服务器上每一版各有各的镜像,能退回上一版,缺了会当场报错。
+# 第三方镜像(postgres / nginx / minio / nats)也一起导出:服务器不用连 Docker Hub。版本取自 docker-compose.prod.yml。
 # 包里的 .env 来自本机 .env.prod(含全部生产密钥),只在本机和服务器之间传,别外传。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -21,7 +23,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 die() { echo "❌ $*" >&2; exit 1; }
 
 # 服务名 → 镜像名 → 来源。build:<上下文目录>:<Dockerfile 的 target>;pull = 第三方镜像。
-# 镜像名(IMAGES,读到项目名后才定)与 baserust/docker-compose.prod.yml、deploy/prod/compose.web.yml 里的 image: 一致。
+# 镜像名(IMAGES)读到项目名后才定:自家的和两份 compose 里的 image: 一致,第三方的从 compose 里取。
+COMPOSE_PROD=baserust/docker-compose.prod.yml
+COMPOSE_WEB=deploy/prod/compose.web.yml
 SERVICES=(app migrate web postgres nginx minio nats)
 SOURCES=(build:baserust:runtime build:baserust:migrate build:basereact:runner pull pull pull pull)
 
@@ -63,7 +67,13 @@ done
 NAME="$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$ENV_PROD" | tail -n 1 | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")"
 [ -n "$NAME" ] || die "$ENV_PROD 里没有 COMPOSE_PROJECT_NAME"
 # 自家镜像带项目名:同一台服务器上的多个项目各载各的,不会互相覆盖同名镜像。
-IMAGES=("$NAME-app:latest" "$NAME-migrate:latest" "$NAME-web:latest" postgres:17-alpine nginx:alpine pgsty/minio:latest nats:alpine)
+# :latest 只是本机构建时的名字,导出前换成按镜像 ID 起的 tag。
+IMAGES=("$NAME-app:latest" "$NAME-migrate:latest" "$NAME-web:latest")
+for repo in postgres nginx pgsty/minio nats; do
+  ref="$(sed -n "s#^ *image: *\($repo:[^ ]*\).*#\1#p" "$COMPOSE_PROD" | sort -u)"
+  [ "$(wc -w <<<"$ref")" -eq 1 ] || die "$COMPOSE_PROD 里 $repo 的镜像应当正好是一个固定版本,现在是:${ref:-没有}"
+  IMAGES+=("$ref")
+done
 
 IMG_DIR="$OUT_DIR/images"
 UPD_DIR="$OUT_DIR/update"
@@ -86,7 +96,8 @@ if [ "${BUILD_MIRROR:-cn}" = cn ]; then
 fi
 
 # 镜像本地没有就拉:国内源模式下从镜像站拉下来再打上原名,FROM / compose 都用原名。
-# 已经有的不重新拉,保持基础镜像稳定,构建缓存才命中得上。要升级就先 docker image rm 它。
+# 已经有的不重新拉,保持基础镜像稳定,构建缓存才命中得上。第三方镜像的版本写死在 compose 里,升级 = 改那里;
+# Dockerfile 的基础镜像(rust / debian / node / distroless)tag 会跟着出安全更新,要吃到就先 docker image rm 它。
 ensure_image() {
   local ref="$1" src
   docker image inspect "$ref" >/dev/null 2>&1 && return 0
@@ -154,22 +165,41 @@ for svc in "${TARGETS[@]}"; do
     [ -z "$(git -C basereact status --porcelain)" ] || release="$release-dirty"
     extra=(--build-arg "APP_RELEASE=$release")
   fi
-  DOCKER_BUILDKIT=1 docker build --platform linux/amd64 ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} \
-    ${extra[@]+"${extra[@]}"} --target "$target" -t "$img" "$ctx"
+  # --provenance=false:默认附带的构建来源信息里有时间戳,内容一样的镜像每次构建 ID 都不同,「没变化就不导出」就失效了。
+  build=(docker build --platform linux/amd64 --provenance=false ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} ${extra[@]+"${extra[@]}"})
+  DOCKER_BUILDKIT=1 "${build[@]}" --target "$target" -t "$img" "$ctx"
+  # sourcemap 和镜像出自同一次构建(参数相同,命中缓存,只是把文件导出来);按前端版本号归档,错误日志里的 release 就是它。
+  if [ "$svc" = web ]; then
+    maps="$OUT_DIR/sourcemaps/$release"
+    rm -rf "$maps"
+    mkdir -p "$maps"
+    DOCKER_BUILDKIT=1 "${build[@]}" --target sourcemaps --output "type=local,dest=$maps" "$ctx"
+    echo "  sourcemap → $maps($(find "$maps" -name '*.map' | wc -l | tr -d ' ') 个)"
+  fi
 done
 
 # ── 导出 ───────────────────────────────────────────────
+id_file() { echo "$IMG_DIR/$(echo "${1%%:*}" | tr '/' '_').id"; }   # $1=镜像名
 EXPORTED=()
-EXPORTED_IDS=()   # 导出成功的镜像 ID:整个包做完(update/ 装好)才记下,中途失败下次会重新导出
+REPLACED=()
+EXPORTED_IDS=()   # 导出成功的「镜像名 镜像 ID」:整个包做完(update/ 装好)才记下,中途失败下次会重新导出
 for svc in "${TARGETS[@]}"; do
-  img="${IMAGES[$(index_of "$svc")]}"
+  i="$(index_of "$svc")"
+  img="${IMAGES[$i]}"
   arch="$(docker image inspect -f '{{.Architecture}}' "$img")" || die "没找到镜像 $img"
   [ "$arch" = amd64 ] || die "$img 是 $arch,服务器要 amd64"
 
   file="$(echo "${img%%:*}" | tr '/' '_')"
   base="$IMG_DIR/$file"
   id="$(docker image inspect -f '{{.Id}}' "$img")"
-  if [ "$MODE" = changed ] && [ -f "$base.tar.gz" ] && [ "$(cat "$base.id" 2>/dev/null)" = "$id" ]; then
+  if [ "${SOURCES[$i]}" != pull ]; then
+    hex="${id#sha256:}"
+    img="${img%%:*}:${hex:0:12}"
+    docker tag "$id" "$img"
+    IMAGES[i]="$img"
+  fi
+  # 比镜像名也比 ID:名字(版本号)变了、内容没变时也要重新导出,否则服务器上没有新名字的镜像
+  if [ "$MODE" = changed ] && [ -f "$base.tar.gz" ] && [ "$(cat "$base.id" 2>/dev/null)" = "$img $id" ]; then
     echo "  = $svc 没变化,跳过"
     continue
   fi
@@ -177,9 +207,20 @@ for svc in "${TARGETS[@]}"; do
   # gzip:docker load 原生能解,服务器不依赖额外工具。先写临时文件再改名:中途失败不留半截文件。
   docker save "$img" | gzip -1 > "$base.tar.gz.tmp"
   mv -f "$base.tar.gz.tmp" "$base.tar.gz"
+  # 被这一版顶替的自家镜像 tag:包做完就删,不然本机每打一次包就多留一份镜像
+  old="$(cut -d' ' -f1 "$base.id" 2>/dev/null || true)"
+  if [ "${SOURCES[$i]}" != pull ] && [[ "$old" = *:* ]] && [ "$old" != "$img" ]; then REPLACED+=("$old"); fi
   rm -f "$base.id"
   EXPORTED+=("$base.tar.gz")
-  EXPORTED_IDS+=("$id")
+  EXPORTED_IDS+=("$img $id")
+done
+# 只构建了指定的几个时,其余的沿用上次导出的那一版(服务器上应当就是它)
+for i in "${!SERVICES[@]}"; do
+  case " ${TARGETS[*]} " in *" ${SERVICES[$i]} "*) continue ;; esac
+  last="$(cut -d' ' -f1 "$(id_file "${IMAGES[$i]}")" 2>/dev/null || true)"
+  [[ "$last" = *:* ]] || die "没有 ${SERVICES[$i]} 的导出记录,不知道服务器上是哪一版:先完整打一次包(./scripts/prod/build.sh)"
+  [ "${SOURCES[$i]}" != pull ] || [ "$last" = "${IMAGES[$i]}" ] || die "${SERVICES[$i]} 的版本变了(${IMAGES[$i]}),上次导出的是 $last:把它一起带上,或者完整打一次包"
+  IMAGES[i]="$last"
 done
 
 # ── 部署包(只有配置、密钥和脚本)──────────────────────
@@ -187,17 +228,23 @@ PKG_NAME="$NAME-deploy_$(date +%Y%m%d_%H%M%S)"
 PKG="$STAGE/$PKG_NAME"
 mkdir -p "$PKG/keys" "$PKG/scripts"
 echo "▶ 收集部署文件"
-cp baserust/docker-compose.prod.yml "$PKG/"
-cp deploy/prod/compose.web.yml "$PKG/"
+# compose 里自家镜像的 tag 占位换成这一版的 tag(写成字面量,不放 .env,原因见 docker-compose.prod.yml 的文件头)
+tag_of() { echo "${IMAGES[$(index_of "$1")]##*:}"; }
+for f in "$COMPOSE_PROD" "$COMPOSE_WEB"; do
+  sed -e "s/\${APP_IMAGE_TAG:-latest}/$(tag_of app)/" -e "s/\${MIGRATE_IMAGE_TAG:-latest}/$(tag_of migrate)/" \
+      -e "s/\${WEB_IMAGE_TAG:-latest}/$(tag_of web)/" "$f" > "$PKG/$(basename "$f")"
+done
+# 注释以外还有 _IMAGE_TAG 或 :latest,就是 compose 里的写法变了、上面没换到
+if grep -vhE '^ *#' "$PKG/docker-compose.prod.yml" "$PKG/compose.web.yml" | grep -E '_IMAGE_TAG|:latest'; then die "compose 里有没换成固定版本的镜像(见上)"; fi
 cp deploy/nginx.conf "$PKG/nginx.conf"
 cp "$ENV_PROD" "$PKG/.env"
 cp "$SECRETS/keys/prod-ed25519.pem" "$SECRETS/keys/prod-ed25519.pub.pem" "$PKG/keys/"
 cp "$SECRETS/seed.prod.toml" "$PKG/seed.prod.toml"
 cp -R baserust/scripts/initdb "$PKG/scripts/initdb"
-cp scripts/prod/deploy.sh "$PKG/"
+cp scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$PKG/"
 chmod 600 "$PKG/.env" "$PKG/keys/prod-ed25519.pem" "$PKG/seed.prod.toml"
-chmod +x "$PKG/deploy.sh"
-# 版本信息:总仓库与各子模块的提交号;有没提交的改动会标出来(这种包没法从仓库复现)。
+chmod +x "$PKG"/*.sh
+# 版本信息:总仓库与各子模块的提交号;有没提交的改动会标出来(这种包没法从仓库复现)。再加每个镜像的名字和 ID。
 {
   echo "package: $PKG_NAME"
   echo "built: $(date '+%Y-%m-%d %H:%M:%S %z')"
@@ -210,6 +257,9 @@ chmod +x "$PKG/deploy.sh"
     [ -z "$(git -C "$path" status --porcelain 2>/dev/null)" ] || dirty=' (有未提交改动)'
     echo "$path: ${sha#[-+U ]}$dirty"
   done
+  for i in "${!SERVICES[@]}"; do
+    echo "image ${SERVICES[$i]}: ${IMAGES[$i]} $(docker image inspect -f '{{.Id}}' "${IMAGES[$i]}" 2>/dev/null || cut -d' ' -f2 "$(id_file "${IMAGES[$i]}")")"
+  done
 } > "$PKG/VERSION"
 
 # 自解压:一段 bash 头 + __PAYLOAD__ 标记行 + tar 原始字节。头部用 tail 从标记的下一行起原样取出 tar。
@@ -221,12 +271,14 @@ cat > "$OUT" <<HEADER
 # 镜像文件放在本文件旁边的 images/ 目录下;没有的镜像沿用服务器上已有的。
 [ -n "\${BASH_VERSION:-}" ] || exec bash "\$0" "\$@"
 set -euo pipefail
+umask 077   # 包里是明文 .env 和私钥:解出来的东西只给自己看
 SELF="\$(cd "\$(dirname "\$0")" && pwd)/\$(basename "\$0")"
+chmod 600 "\$SELF"
 WORK="\$(mktemp -d "\$(dirname "\$SELF")/.deploy.XXXX")"
 trap 'rm -rf "\$WORK"' EXIT
 echo "▶ 解包到 \$WORK"
 tail -n +"\$(awk '/^__PAYLOAD__\$/ { print NR + 1; exit }' "\$SELF")" "\$SELF" | tar -x -C "\$WORK"
-DEPLOY_IMAGES_DIR="\$(dirname "\$SELF")/images" bash "\$WORK/$PKG_NAME/deploy.sh" "\$@"
+DEPLOY_UPLOAD_DIR="\$(dirname "\$SELF")" DEPLOY_IMAGES_DIR="\$(dirname "\$SELF")/images" bash "\$WORK/$PKG_NAME/deploy.sh" "\$@"
 exit
 __PAYLOAD__
 HEADER
@@ -251,6 +303,7 @@ for i in ${EXPORTED[@]+"${!EXPORTED[@]}"}; do
   ln "$f" "$UPD_DIR/images/" 2>/dev/null || cp -p "$f" "$UPD_DIR/images/"
   echo "${EXPORTED_IDS[$i]}" > "${f%.tar.gz}.id"
 done
+for old in ${REPLACED[@]+"${REPLACED[@]}"}; do docker image rm "$old" >/dev/null 2>&1 || true; done
 
 echo
 echo "✅ 打包完成($(sed -n 's/^stack: //p' "$PKG/VERSION"))"

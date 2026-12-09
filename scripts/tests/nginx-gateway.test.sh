@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# 网关配置(baserust/nginx.conf、deploy/nginx.conf)的回归测试:真起一个 nginx,后面接桩上游,
+# 查三件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么。
+#   bash scripts/tests/nginx-gateway.test.sh        (要 docker;Git Bash 也行)
+#   NGINX_IMAGE=nginx:<版本> …                      换 nginx 版本(缺省取 baserust/docker-compose.prod.yml 里钉的那个)
+#
+# 开发环境和 e2e 都不经 nginx(vite 代理直连后端、单进程内嵌 idm),这一层配错了只有生产才看得到:
+#   - 经 API 的上传(头像、/contents/upload)后端收到 10 MiB,nginx 默认只放 1 MB —— 不放开就被这一层拦掉;
+#   - nginx 自己拒掉的请求也要回统一错误体 {code,error},前端不用另认一套 HTML 错误页;
+#   - idm 的路由(三组 /auth/ 前缀、/admin/platform/)要分到 idm,别的 /api/ 到 app,/health 到 app。
+# 容器、网络都以 brs-nginx-test-<进程号> 开头,结束时(含失败)按 ID 删掉。
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STACK="$(cd "$HERE/../.." && pwd)"
+IMAGE="${NGINX_IMAGE:-$(sed -n 's/^ *image: *\(nginx:[^ ]*\).*/\1/p' "$STACK/baserust/docker-compose.prod.yml" | head -n 1)}"
+[ -n "$IMAGE" ] || { echo "baserust/docker-compose.prod.yml 里没找到 nginx 镜像"; exit 1; }
+export MSYS_NO_PATHCONV=1   # Git Bash 别把容器里的路径改写成 Windows 路径
+
+PREFIX="brs-nginx-test-$$"
+WORK="$(mktemp -d)"
+NET=""
+CONTAINERS=()
+cleanup() {
+  for c in ${CONTAINERS[@]+"${CONTAINERS[@]}"}; do docker rm -f "$c" >/dev/null 2>&1 || true; done
+  if [ -n "$NET" ]; then docker network rm "$NET" >/dev/null 2>&1 || true; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fails=0
+check() { # $1=说明 $2=期望 $3=实际
+  if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1:期望 $2,实际 $3"; fails=$((fails + 1)); fi
+}
+
+# 起一个 nginx 容器,配置从标准输入的 tar 流放进去(不挂载本机路径:Git Bash 和 CI 同一种写法)。
+start_nginx() { # $1=容器名 $2=配置文件;其余 = docker create 的参数。输出容器 ID
+  local name="$1" conf="$2" id
+  shift 2
+  mkdir -p "$WORK/$name"
+  cp "$conf" "$WORK/$name/nginx.conf"
+  id="$(docker create --name "$name" --network "$NET" "$@" "$IMAGE")"
+  tar -C "$WORK/$name" -cf - nginx.conf | docker cp - "$id:/etc/nginx/" >/dev/null
+  docker start "$id" >/dev/null
+  echo "$id"
+}
+
+# 桩上游:应答里带上自己是谁、收到的请求体多大;/api/v1/backend-413 模拟后端自己拒绝过大的上传。
+stub_conf() { # $1=角色
+  cat >"$WORK/stub-$1.conf" <<EOF
+events {}
+http {
+    client_max_body_size 0;
+    server {
+        listen 8080; listen 3000; listen 9000;
+        location = /api/v1/backend-413 {
+            default_type application/json;
+            return 413 '{"code":"payload_too_large","error":"from backend"}';
+        }
+        location / {
+            default_type application/json;
+            return 200 '{"who":"$1","port":"\$server_port","len":"\$content_length"}';
+        }
+    }
+}
+EOF
+  echo "$WORK/stub-$1.conf"
+}
+
+# 在网关容器里发请求。输出两行:「状态码 内容类型」和响应体。
+# Expect 头清掉:浏览器不发 100-continue,请求体是直接跟上来的,超限时 nginx 要在对方还在发的时候应答。
+req() { # $1=方法 $2=路径 $3=请求体字节数(0 = 不带)
+  docker exec "$GW" sh -c '
+    if [ "$3" -gt 0 ]; then
+      head -c "$3" /dev/zero >/tmp/body
+      curl -sS -o /tmp/resp -w "%{http_code} %{content_type}\n" -X "$1" -H "Expect:" \
+        -H "Content-Type: application/octet-stream" --data-binary @/tmp/body "http://127.0.0.1$2"
+    else
+      curl -sS -o /tmp/resp -w "%{http_code} %{content_type}\n" -X "$1" "http://127.0.0.1$2"
+    fi
+    cat /tmp/resp; echo' sh "$1" "$2" "$3" 2>&1
+}
+status_of() { sed -n '1s/ .*//p' <<<"$1"; }
+type_of() { sed -n '1s/^[0-9]* //p' <<<"$1"; }
+body_of() { sed -n '2p' <<<"$1"; }
+who_of() { body_of "$1" | sed -n 's/.*"who":"\([a-z]*\)".*/\1/p'; }
+len_of() { body_of "$1" | sed -n 's/.*"len":"\([0-9]*\)".*/\1/p'; }
+
+MB=$((1024 * 1024))
+TOO_LARGE='{"code":"payload_too_large","error":"Payload too large"}'
+
+suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = 没有前端)
+  local conf="$1" root_expect="$2" out c
+  echo "▶ ${conf#"$STACK"/}"
+  NET="$PREFIX-net"
+  docker network create "$NET" >/dev/null
+  for role in app idm web minio; do
+    CONTAINERS+=("$(start_nginx "$PREFIX-$role" "$(stub_conf "$role")" --network-alias "$role")")
+  done
+  GW="$(start_nginx "$PREFIX-gw" "$conf")"
+  CONTAINERS+=("$GW")
+  # 等网关能把请求转到上游(upstream 的 resolve 要等第一次 DNS 解析)
+  for _ in $(seq 1 50); do
+    [ "$(status_of "$(req GET /health 0)")" = 200 ] && break
+    sleep 0.2
+  done
+
+  echo "  -- 分流"
+  check "/health → app" app "$(who_of "$(req GET /health 0)")"
+  check "/api/v1/admin/widgets → app" app "$(who_of "$(req GET /api/v1/admin/widgets 0)")"
+  check "/api/v1/frontend/profile → app" app "$(who_of "$(req GET /api/v1/frontend/profile 0)")"
+  check "/api/v1/public/auth/login → idm" idm "$(who_of "$(req POST /api/v1/public/auth/login 16)")"
+  check "/api/v1/frontend/auth/me → idm" idm "$(who_of "$(req GET /api/v1/frontend/auth/me 0)")"
+  check "/api/v1/admin/auth/users → idm" idm "$(who_of "$(req GET /api/v1/admin/auth/users 0)")"
+  check "/api/v1/admin/platform/tenants → idm" idm "$(who_of "$(req GET /api/v1/admin/platform/tenants 0)")"
+  check "/content/x → minio" minio "$(who_of "$(req GET /content/x 0)")"
+  out="$(req GET / 0)"
+  if [ "$root_expect" = web ]; then
+    check "/ → web" web "$(who_of "$out")"
+  else
+    check "/ → 404(没有前端)" 404 "$(status_of "$out")"
+  fi
+
+  echo "  -- 请求体上限"
+  out="$(req POST /api/v1/frontend/profile/avatar $((MB * 3 / 2)))"
+  check "app:1.5 MB 的上传放行,请求体完整到达" "200 app $((MB * 3 / 2))" "$(status_of "$out") $(who_of "$out") $(len_of "$out")"
+  out="$(req POST /api/v1/frontend/contents/upload $((MB * 9)))"
+  check "app:9 MB 的上传放行" "200 app" "$(status_of "$out") $(who_of "$out")"
+  out="$(req POST /api/v1/admin/auth/users/u1/avatar $((MB * 9)))"
+  check "idm:9 MB 的上传放行(后台代传头像)" "200 idm" "$(status_of "$out") $(who_of "$out")"
+  out="$(req POST /api/v1/frontend/contents/upload $((MB * 11)))"
+  check "app:11 MB 仍交给后端判(它回统一错误体)" "200 app" "$(status_of "$out") $(who_of "$out")"
+  out="$(req POST /api/v1/frontend/contents/upload $((MB * 13)))"
+  check "app:13 MB 被 nginx 拒,状态码 413" 413 "$(status_of "$out")"
+  check "app:13 MB 的应答是 JSON" application/json "$(type_of "$out")"
+  check "app:13 MB 的应答是统一错误体" "$TOO_LARGE" "$(body_of "$out")"
+  out="$(req POST /api/v1/admin/auth/users/u1/avatar $((MB * 13)))"
+  check "idm:13 MB 被 nginx 拒,统一错误体" "413 $TOO_LARGE" "$(status_of "$out") $(body_of "$out")"
+  out="$(req PUT /content/big $((MB * 40)))"
+  check "presign 直传:40 MB 放行" "200 minio" "$(status_of "$out") $(who_of "$out")"
+  out="$(req PUT /content/big $((MB * 60)))"
+  check "presign 直传:60 MB 被 nginx 拒,统一错误体" "413 $TOO_LARGE" "$(status_of "$out") $(body_of "$out")"
+  out="$(req POST /api/v1/backend-413 1024)"
+  check "后端自己回的 413 原样透传" '413 {"code":"payload_too_large","error":"from backend"}' "$(status_of "$out") $(body_of "$out")"
+
+  echo "  -- 网关自己的存活探针"
+  check "/nginx-health 容器内可达" 200 "$(status_of "$(req GET /nginx-health 0)")"
+  check "/nginx-health 容器外不可达" 404 "$(docker exec "$PREFIX-app" curl -s -o /dev/null -w '%{http_code}' "http://$PREFIX-gw/nginx-health")"
+
+  for c in "${CONTAINERS[@]}"; do docker rm -f "$c" >/dev/null; done
+  CONTAINERS=()
+  docker network rm "$NET" >/dev/null
+  NET=""
+}
+
+suite "$STACK/baserust/nginx.conf" 404
+suite "$STACK/deploy/nginx.conf" web
+
+echo
+if [ "$fails" -gt 0 ]; then echo "❌ $fails 项不通过"; exit 1; fi
+echo "✅ 全部通过"
