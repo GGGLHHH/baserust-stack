@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 网关配置(baserust/nginx.conf、deploy/nginx.conf)的回归测试:真起一个 nginx,后面接桩上游,
-# 查三件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么。
+# 查四件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么、换了后端容器后多久跟上。
 #   bash scripts/tests/nginx-gateway.test.sh        (要 docker;Git Bash 也行)
 #   NGINX_IMAGE=nginx:<版本> …                      换 nginx 版本(缺省取 baserust/docker-compose.prod.yml 里钉的那个)
 #
@@ -97,7 +97,8 @@ suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = �
   for role in app idm web minio; do
     CONTAINERS+=("$(start_nginx "$PREFIX-$role" "$(stub_conf "$role")" --network-alias "$role")")
   done
-  GW="$(start_nginx "$PREFIX-gw" "$conf")"
+  # --dns 指到不通的地址:容器名查不到时 Docker DNS 往外问不到,回 SERVFAIL(最后一节要用)。容器名照常能解析。
+  GW="$(start_nginx "$PREFIX-gw" "$conf" --dns 127.0.0.1)"
   CONTAINERS+=("$GW")
   # 等网关能把请求转到上游(upstream 的 resolve 要等第一次 DNS 解析)
   for _ in $(seq 1 50); do
@@ -146,6 +147,23 @@ suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = �
   echo "  -- 网关自己的存活探针"
   check "/nginx-health 容器内可达" 200 "$(status_of "$(req GET /nginx-health 0)")"
   check "/nginx-health 容器外不可达" 404 "$(docker exec "$PREFIX-app" curl -s -o /dev/null -w '%{http_code}' "http://$PREFIX-gw/nginx-health")"
+
+  echo "  -- 换 app 容器时正好撞上解析失败"
+  docker rm -f "${CONTAINERS[0]}" >/dev/null
+  CONTAINERS[0]="$(docker run -d --name "$PREFIX-fill" --network "$NET" "$IMAGE" sleep 600)"   # 占住旧 IP,新容器换一个
+  local seen=no recovered=no start
+  for _ in $(seq 1 60); do
+    if docker logs "$GW" 2>&1 | grep 'app could not be resolved' >/dev/null; then seen=yes; break; fi
+    sleep 0.5
+  done
+  check "旧容器没了,nginx 解析失败过一次" yes "$seen"
+  CONTAINERS+=("$(start_nginx "$PREFIX-app2" "$(stub_conf app)" --network-alias app)")
+  start=$SECONDS
+  while [ $((SECONDS - start)) -lt 10 ]; do
+    if [ "$(docker exec "$GW" curl -s -o /dev/null -m 2 -w '%{http_code}' http://127.0.0.1/health || true)" = 200 ]; then recovered=yes; break; fi
+    sleep 0.2
+  done
+  check "新容器起来后 10 秒内恢复(resolver_timeout)" yes "$recovered"
 
   for c in "${CONTAINERS[@]}"; do docker rm -f "$c" >/dev/null; done
   CONTAINERS=()
