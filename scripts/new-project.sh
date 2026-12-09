@@ -7,6 +7,7 @@
 #   ./scripts/new-project.sh shop --public            建公开仓库
 #   ./scripts/new-project.sh shop --remote-base <URL前缀>   不建 GitHub 仓库,推到 <URL前缀>/<仓库名>.git(事先建好的空仓库)
 #   ./scripts/new-project.sh shop --dir ../shop-stack       项目的本地目录(默认和本仓库并排:../<项目名>-stack)
+#   ./scripts/new-project.sh shop --port-base 24000         开发端口用 24000 起的一段(默认按项目名算一段,避开并排目录里的其他项目)
 #
 # 建出来的:
 #   <项目名>-stack     总仓库(本仓库的副本):子模块 baserust/、basereact/ 改指向下面两个项目仓库,
@@ -14,7 +15,8 @@
 #   <项目名>-backend   后端(baserust 的副本)
 #   <项目名>-frontend  前端(basereact 的副本)
 # 目录名、crate 名等内部名字都不改:改了以后每次同步都会冲突。项目对外的名字靠项目名参数化
-# (compose 项目名、部署目录、镜像名、品牌文件)。
+# (compose 项目名、部署目录、镜像名、品牌文件)。项目和底座的固定差异(compose 项目名、开发端口、不收依赖升级 PR)
+# 写在 scripts/project-overlay.sh,同步时自动处理,不会因此冲突。
 #
 # 不用 GitHub 的 fork:公开仓库的 fork 不能设成私有;这里新建仓库、推底座历史、把底座地址记进 project.env。
 set -euo pipefail
@@ -23,14 +25,17 @@ BASE_ROOT="$(pwd)"
 
 die() { echo "❌ $*" >&2; exit 1; }
 step() { echo; echo "▶ $*"; }
+# shellcheck source=scripts/project-overlay.sh
+. scripts/project-overlay.sh
 
-NAME=""; OWNER=""; VISIBILITY=--private; REMOTE_BASE=""; DIR=""
+NAME=""; OWNER=""; VISIBILITY=--private; REMOTE_BASE=""; DIR=""; PORT_BASE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --owner) OWNER="${2:?--owner 后面要跟账号或组织名}"; shift 2 ;;
     --public) VISIBILITY=--public; shift ;;
     --remote-base) REMOTE_BASE="${2:?--remote-base 后面要跟地址前缀}"; REMOTE_BASE="${REMOTE_BASE%/}"; shift 2 ;;
     --dir) DIR="${2:?--dir 后面要跟目录}"; shift 2 ;;
+    --port-base) PORT_BASE="${2:?--port-base 后面要跟端口}"; shift 2 ;;
     -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;
     -*) die "不认识的参数 $1(用 --help 看用法)" ;;
     *) [ -z "$NAME" ] || die "只能给一个项目名"; NAME="$1"; shift ;;
@@ -38,6 +43,9 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$NAME" ] || die "缺项目名:./scripts/new-project.sh <项目名>"
 [[ "$NAME" =~ ^[a-z][a-z0-9-]*$ ]] || die "项目名只能用小写字母、数字、短横线,字母开头:$NAME"
+if [ -n "$PORT_BASE" ]; then
+  { [[ "$PORT_BASE" =~ ^[0-9]+$ ]] && [ "$PORT_BASE" -ge 1024 ] && [ "$PORT_BASE" -le 65000 ]; } || die "--port-base 要是 1024–65000 的数字:$PORT_BASE"
+fi
 [ -f project.env ] && die "这里已经是一个项目(有 project.env),请在底座 baserust-stack 里运行"
 git diff --quiet && git diff --cached --quiet || die "底座有没提交的改动:先提交或收起,新项目要从干净的提交起"
 git symbolic-ref -q HEAD >/dev/null || die "底座不在分支上(detached HEAD):先切到主分支"
@@ -117,16 +125,26 @@ if [ -z "$REMOTE_BASE" ]; then
   done
 fi
 
-# 后端 / 前端:底座本地子模块的当前提交(= 底座总仓库钉住的版本)连同历史推到新仓库
-step "推后端、前端的底座历史"
-push_history() {   # $1=子模块目录 $2=分支 $3=新仓库地址
+# 开发端口:先在临时目录里定好,后端、前端、总仓库都按它改
+mkdir "$STAGE/stack"
+cp .env.project "$STAGE/stack/"
+overlay_assign_ports "$STAGE/stack" "${PORT_BASE:-$(overlay_pick_port_base "$NAME" "$(dirname "$DIR")")}"
+PROJECT_PORTS="$STAGE/stack/.env.project"
+port_of() { sed -n "s/^$1=//p" "$PROJECT_PORTS"; }
+
+# 后端 / 前端:底座本地子模块的当前提交(= 底座总仓库钉住的版本)连同历史,再加一个起项目的提交(端口、dependabot)
+step "推后端、前端"
+push_history() {   # $1=子模块目录 $2=分支 $3=新仓库地址 $4=backend / frontend
   local sha; sha="$(git -C "$1" rev-parse HEAD)"
-  git clone -q --no-local "$BASE_ROOT/$1" "$STAGE/$1"
-  git -C "$STAGE/$1" push -q "$3" "$sha:refs/heads/$2"
+  git clone -q --no-local --no-checkout "$BASE_ROOT/$1" "$STAGE/$1"
+  git -C "$STAGE/$1" checkout -q -B "$2" "$sha"
+  overlay_apply "$STAGE/$1" "$4" "$NAME" "$PROJECT_PORTS"
+  git -C "$STAGE/$1" commit -qa -m "chore: start $NAME from $1" -m "dev ports and dependabot settings, see scripts/project-overlay.sh in $STACK_REPO"
+  git -C "$STAGE/$1" push -q "$3" "HEAD:refs/heads/$2"
   echo "  ✓ $1 @ ${sha:0:8} → $3($2)"
 }
-push_history baserust "$BASE_BACKEND_BRANCH" "$(url_of "$BACKEND_REPO")"
-push_history basereact "$BASE_FRONTEND_BRANCH" "$(url_of "$FRONTEND_REPO")"
+push_history baserust "$BASE_BACKEND_BRANCH" "$(url_of "$BACKEND_REPO")" backend
+push_history basereact "$BASE_FRONTEND_BRANCH" "$(url_of "$FRONTEND_REPO")" frontend
 
 # 总仓库:底座当前提交的历史 + 一个起项目的提交
 step "建总仓库 $DIR"
@@ -141,8 +159,14 @@ git config -f .gitmodules submodule.basereact.url "../$FRONTEND_REPO.git"
 while read -r name _; do
   git config -f .gitmodules "submodule.$name.url" "$(sub_url "$name")"
 done < <(libs)
-# 本机开发 compose 的项目名:和底座、别的项目同时跑也不撞容器和数据卷
-sed -i.bak "s/^name: baserust-stack$/name: $NAME-stack/" compose.yaml && rm -f compose.yaml.bak
+# 本机开发 compose 的项目名和端口:和底座、别的项目同时跑也不撞容器、数据卷和端口
+cp "$PROJECT_PORTS" .env.project
+overlay_apply . stack "$NAME" .env.project
+# 没换到就会沿用底座的项目名,docker compose up / down 直接作用到底座的容器和数据卷上
+grep -qx "name: $NAME-stack" compose.yaml || die "compose.yaml 的项目名没换成 $NAME-stack:底座改了那一行的写法?见 scripts/project-overlay.sh"
+grep -qx "BACKEND_DEV_PORT=$(port_of BACKEND_DEV_PORT)" .env.project || die "没分配到开发端口"
+# 后端 / 前端钉到刚推上去的提交
+for sub in baserust basereact; do git update-index --cacheinfo "160000,$(git -C "$STAGE/$sub" rev-parse HEAD),$sub"; done
 cat > project.env <<EOF
 # 本项目由 baserust-stack 底座生成(scripts/new-project.sh,$(date '+%Y-%m-%d'))。
 # scripts/sync-base.sh 按这里的地址合并底座的更新。这个文件只有项目里有,底座里没有。
@@ -154,7 +178,7 @@ BASE_BACKEND_BRANCH=$BASE_BACKEND_BRANCH
 BASE_FRONTEND_URL=$BASE_FRONTEND_URL
 BASE_FRONTEND_BRANCH=$BASE_FRONTEND_BRANCH
 EOF
-git add .gitmodules compose.yaml project.env
+git add .gitmodules compose.yaml project.env .env.project .github
 git commit -q -m "chore: start $NAME from baserust-stack" -m "base: $BASE_STACK_URL @ $(git rev-parse --short HEAD)"
 git push -q -u origin "HEAD:refs/heads/$BASE_STACK_BRANCH"
 echo "  ✓ $(url_of "$STACK_REPO")($BASE_STACK_BRANCH)"
@@ -169,6 +193,7 @@ bash scripts/check-git-deps.sh
 cat <<EOF
 
 ✅ 项目 $NAME 建好了:$DIR
+  开发端口:整栈 $(port_of NGINX_PORT),后端 $(port_of BACKEND_DEV_PORT),前端 $(port_of FRONTEND_DEV_PORT),pg $(port_of PG_PORT)(全部在 .env.project)
   下一步:
     1. 改品牌:basereact/src/brand.tsx、basereact/src/i18n/locales/*/common.json 的 appTitle、basereact/public/ 下的图标
     2. 加业务:照 docs/new-project.md 的「怎么改才好同步」

@@ -9,6 +9,7 @@
 #   2. 后端、前端:各开一个 sync/base-<日期> 分支,合并底座的那个版本
 #   3. 总仓库:开同名分支合并底座;子模块指针 —— 后端 / 前端用刚合并出来的提交,
 #      库(rust-idm / rust-content / cadenza 等)跟底座走;.gitmodules 取底座的,后端 / 前端的地址保留项目自己的
+#      项目和底座的固定差异(开发端口、compose 项目名、dependabot 设置,见 project-overlay.sh)不会成为冲突
 #   4. 检查:子模块和 Cargo.lock 一致、nginx 配置没漂移,再跑测试
 # 有冲突就停下,列出文件。解决完提交(后端 / 前端在各自目录里,总仓库在这里),再运行一次本脚本,
 # 已经合并好的会跳过。
@@ -18,6 +19,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 die() { echo "❌ $*" >&2; exit 1; }
 step() { echo; echo "▶ $*"; }
+# shellcheck source=scripts/project-overlay.sh
+. scripts/project-overlay.sh
 
 RUN_TESTS=1
 for arg in "$@"; do
@@ -84,7 +87,7 @@ BASE_FRONTEND_SHA="$(pinned basereact)"
 echo "  底座 ${BASE_STACK_SHA:0:8}:后端 ${BASE_BACKEND_SHA:0:8},前端 ${BASE_FRONTEND_SHA:0:8}"
 
 # 子模块合并:从项目现在钉住的提交开分支,合并底座钉住的版本
-merge_sub() {   # $1=目录 $2=底座分支 $3=底座提交
+merge_sub() {   # $1=目录 $2=底座分支 $3=底座提交 $4=backend / frontend
   local d="$1" here
   git -C "$d" fetch -q upstream "$2"
   git -C "$d" cat-file -e "$3^{commit}" 2>/dev/null \
@@ -100,8 +103,11 @@ merge_sub() {   # $1=目录 $2=底座分支 $3=底座提交
       || die "$d 不在总仓库钉住的提交 ${here:0:8} 上:先 git submodule update $d(或把它切回去)再运行"
     new_branch "$d"
   fi
-  if ! git -C "$d" merge -q --no-edit -m "chore: merge base ${3:0:8}" "$3"; then
-    in_merge "$d" || die "$d 的合并没开始(见上面 git 的报错,比如未跟踪的文件会被覆盖)"
+  git -C "$d" merge -q --no-ff --no-commit "$3" || in_merge "$d" || die "$d 的合并没开始(见上面 git 的报错,比如未跟踪的文件会被覆盖)"
+  overlay_merge "$d" "$4" "$PROJECT_NAME" .env.project "$3"
+  if [ -z "$(conflicts "$d")" ]; then
+    git -C "$d" commit -q -m "chore: merge base ${3:0:8}"
+  else
     echo "❌ $d 合并有冲突:" >&2
     conflicts "$d" | sed 's/^/     /' >&2
     die "进 $d 解决冲突、git add、git commit,再运行 ./scripts/sync-base.sh"
@@ -110,8 +116,8 @@ merge_sub() {   # $1=目录 $2=底座分支 $3=底座提交
 }
 
 step "合并后端、前端"
-merge_sub baserust "$BASE_BACKEND_BRANCH" "$BASE_BACKEND_SHA"
-merge_sub basereact "$BASE_FRONTEND_BRANCH" "$BASE_FRONTEND_SHA"
+merge_sub baserust "$BASE_BACKEND_BRANCH" "$BASE_BACKEND_SHA" backend
+merge_sub basereact "$BASE_FRONTEND_BRANCH" "$BASE_FRONTEND_SHA" frontend
 
 step "合并总仓库"
 if git merge-base --is-ancestor "$BASE_STACK_SHA" HEAD; then
@@ -123,6 +129,7 @@ else
   if ! G -c advice.submoduleMergeConflict=false merge -q --no-commit --no-ff "$BASE_STACK_SHA" >/dev/null; then
     in_merge . || die "总仓库的合并没开始(见上面 git 的报错)"
   fi
+  overlay_merge . stack "$PROJECT_NAME" .env.project "$BASE_STACK_SHA"
   # .gitmodules:取底座的(底座可能加了库),后端 / 前端换回项目自己的地址,库的相对地址换成底座的绝对地址
   backend_url="$(git config --blob HEAD:.gitmodules submodule.baserust.url)"
   frontend_url="$(git config --blob HEAD:.gitmodules submodule.basereact.url)"

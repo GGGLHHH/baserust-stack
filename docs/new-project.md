@@ -27,13 +27,17 @@ baserust-stack ──── 起项目时复制历史 ────▶ shop-stack 
 ```bash
 gh auth status                                  # 需要 GitHub CLI 已登录
 ./scripts/new-project.sh shop                   # 当前账号下建 3 个私有仓库;--owner my-org 建在组织下
+                                                # --port-base 24000:开发端口用 24000 起的一段(缺省按项目名自动分)
 ```
 
 脚本会:
-1. 建 `shop-stack`、`shop-backend`、`shop-frontend` 三个仓库,把底座当前版本连同历史推上去;
+1. 建 `shop-stack`、`shop-backend`、`shop-frontend` 三个仓库,把底座当前版本连同历史推上去,各加一个起项目的提交;
 2. 在 `../shop-stack` 检出总仓库:子模块 `baserust/`、`basereact/` 指向项目仓库,库仍指向底座;
-   本机开发 compose 的项目名改成 `shop-stack`(和底座同时跑,容器、数据卷、镜像都不撞);
-3. 写 `project.env`(底座各仓库的地址和分支,同步时用),提交并推送。
+   本机开发 compose 的项目名改成 `shop-stack`,并分到一套自己的开发端口(见下面「本机开发」)——
+   和底座、别的项目同时跑,容器、数据卷、镜像、端口都不撞;
+3. 三个仓库的 dependabot 都设成不提依赖升级 PR:**依赖升级在底座做**,跟着同步过来。项目自己合一份,`Cargo.lock` /
+   `pnpm-lock.yaml` 就和底座分叉,下次同步必冲突。安全漏洞的 PR 不受影响;项目自己加的依赖自己升;
+4. 写 `project.env`(底座各仓库的地址和分支,同步时用),提交并推送。
 
 然后:
 - **改品牌**:`basereact/src/brand.tsx`(侧边栏名称 / 图标)、`basereact/src/i18n/locales/*/common.json` 的 `appTitle`、
@@ -56,8 +60,10 @@ gh auth status                                  # 需要 GitHub CLI 已登录
 2. 后端、前端、总仓库各开一个 `sync/base-<日期>` 分支合并;
 3. 总仓库的子模块指针:后端 / 前端用刚合并出来的提交,库跟底座走;`.gitmodules` 取底座的(底座新加的库也带过来),
    后端 / 前端的地址保留项目自己的;
-4. 检查子模块和 `Cargo.lock` 一致、nginx 配置没漂移,再跑后端 lint / test、前端 lint / tsc / test;
-5. **不推送**:看过以后按脚本最后打印的命令推(先后端、前端,最后总仓库),再照常打包部署。
+4. 项目和底座的固定差异(compose 项目名、开发端口、dependabot 设置,都写在 `scripts/project-overlay.sh`)自动处理,不会成为冲突;
+   项目自己在这几个文件里加的东西照常保留;
+5. 检查子模块和 `Cargo.lock` 一致、nginx 配置没漂移,再跑后端 lint / test、前端 lint / tsc / test;
+6. **不推送**:看过以后按脚本最后打印的命令推(先后端、前端,最后总仓库),再照常打包部署。
 
 **有冲突**:脚本停下并列出文件。进对应目录解决、`git add`、`git commit`,再运行一次脚本,已经合并好的会跳过。
 生成的文件冲突了不用手改,随便取一边,再重新生成:
@@ -66,7 +72,7 @@ gh auth status                                  # 需要 GitHub CLI 已登录
 |---|---|
 | `basereact/src/routeTree.gen.ts` | `pnpm generate-routes` |
 | `basereact/src/generated/*` | 起后端后 `pnpm generate` |
-| `baserust/tests/snapshots/openapi_snapshot__openapi.snap` | `just openapi-snapshot-accept` |
+| `baserust/tests/snapshots/api__openapi_snapshot__openapi.snap` | `just openapi-snapshot-accept` |
 | `Cargo.lock` / `pnpm-lock.yaml` | `cargo check` / `pnpm install` |
 
 **多久同步一次**:底座每发一版就同步一次。小步多次,每次冲突都很少;攒半年再合,冲突会很多。
@@ -167,5 +173,13 @@ app / content / search 各拆成三个账号:`<schema>_owner`(跑迁移、拥有
 
 ## 本机开发
 
-项目和底座、别的项目在同一台机器上同时跑时,compose 项目名已经各不相同(容器、数据卷、镜像都按它区分);端口改 `.env.compose`
-(总仓库)和 `baserust/.env`、`basereact/.env`。
+每个项目有自己的 compose 项目名(容器、数据卷、镜像按它区分)和自己的一段开发端口,底座和几个项目可以同时跑。
+
+- **端口表**在总仓库的 `.env.project`(进仓库,团队里每个人一样):整栈入口 `NGINX_PORT`、后端 `BACKEND_DEV_PORT`、
+  前端 `FRONTEND_DEV_PORT`、`PG_PORT` 等。缺省按项目名算出 20000–31999 里的一段,避开并排目录里别的项目;两台机器上各自起的项目仍可能算到
+  同一段,撞了就用 `--port-base` 重新指定。
+- 生成时已经按它改好了后端、前端的 `.env.example`,以及**没有 `.env` 时的兜底值**(`basereact/vite.config.ts`、`baserust/justfile`)——
+  没建 `.env` 的人也不会连到底座或别的项目的服务上。底座文档、注释里提到的 8137 / 7621 / 5821 等是底座的端口,对应到项目看 `.env.project`。
+- 改端口:改 `.env.project`,再同步改 `baserust/.env.example`、`basereact/.env.example`、`vite.config.ts`、`justfile` 和自己的 `.env`。
+- **老项目**(在有端口分配之前起的,还在用底座的端口):同步底座之后执行一次 `just project-ports`,看一眼 diff,三个仓库各自提交。
+- 总仓库每周自动跑一次整栈冒烟(`.github/workflows/full-stack.yml`,约半小时);私有仓库的 Actions 分钟数紧张就删掉里面的 `schedule`。
