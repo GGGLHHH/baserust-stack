@@ -23,33 +23,23 @@ jobs:
           # 默认的 GITHUB_TOKEN 只能读本仓库。子模块是私有仓库时(new-project.sh 默认建私有的),
           # 在仓库 Settings → Secrets 里加 SUBMODULES_TOKEN(能读这几个仓库的 fine-grained token)。
           token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
-      - name: Shellcheck
-        run: |
-          shellcheck -S warning scripts/*.sh scripts/prod/*.sh baserust/scripts/initdb/*.sh
-      # deploy/nginx.conf 必须 = baserust/nginx.conf + 「location / → web」。
-      - name: nginx config drift
-        run: bash scripts/check-nginx-drift.sh
-      # 子模块指针必须等于 baserust/Cargo.lock 锁的 idm / content 提交(打包用子模块源码构建)。
-      # 两份网关配置都让 nginx 自己过一遍语法(`resolve` 这类参数老版本不认,在这里就会红)。
-      - name: nginx config syntax
-        run: |
-          for conf in baserust/nginx.conf deploy/nginx.conf; do
-            docker run --rm -v "$PWD/$conf:/etc/nginx/nginx.conf:ro" nginx:alpine nginx -t
-          done
-      - name: Submodules match Cargo.lock
-        run: bash scripts/check-git-deps.sh
-      - name: Dev compose config
-        run: docker compose config -q
-      # 生产:init.sh 生成一份临时配置,按部署包的目录结构摆好,校验 compose 能解析、变量齐全。
-      - name: Prod init + compose config
-        run: |
-          tmp="$(mktemp -d)"
-          ENV_PROD="$tmp/.env.prod" PROD_SECRETS="$tmp/secrets" bash scripts/prod/init.sh --name citest --port 18080
-          mkdir "$tmp/pkg"
-          cp baserust/docker-compose.prod.yml deploy/prod/compose.web.yml "$tmp/pkg/"
-          cp "$tmp/.env.prod" "$tmp/pkg/.env"
-          docker compose -p citest --project-directory "$tmp/pkg" \
-            -f "$tmp/pkg/docker-compose.prod.yml" -f "$tmp/pkg/compose.web.yml" config -q
+      # shellcheck、nginx 配置没漂移、子模块指针和 Cargo.lock 一致、镜像版本固定、两套 compose 能解析(本机 just check 是同一个脚本)
+      - name: Static checks
+        run: bash scripts/check.sh
+
+  # 动生产数据的脚本(部署、备份、恢复、回滚、拆账号)和网关配置、起项目 / 同步底座,都在真容器、真 git 仓库上跑一遍。
+  # 本机:just test-scripts。
+  scripts:
+    name: script tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+      - uses: taiki-e/install-action@just
+      - name: Run script tests
+        run: bash scripts/tests/run-all.sh
 
   # 整栈端到端冒烟(e2e/):真浏览器 → 前端 dev server → /api 代理 → 内存模式的后端。
   # 钉的是「这一组子模块指针拼在一起还能用」:登录、会话 cookie、路由守卫、统一错误契约。不需要 docker。

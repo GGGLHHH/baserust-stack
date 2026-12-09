@@ -46,7 +46,8 @@ docker compose up -d --build      # 首次要编译 Rust release 镜像，约 10
 
 - `compose.yaml` 用 `include` **原样复用** `baserust/docker-compose.yml`（pg / migrate / nats / minio / app / idm / nginx / dbhub），不复制、不改它；只额外加一个 `web` 服务（`basereact/Dockerfile`，TanStack Start SSR）。
 - `deploy/baserust.override.yml` 把 nginx 的配置换成 `deploy/nginx.conf`：和 `baserust/nginx.conf` 完全相同，只有 `location /` 从 404 改成反代到 `web`。前端和 `/api` 同源，httponly cookie 不跨域。文本类响应（API 的 JSON、SSR 的 HTML）在这一层 gzip；前端的静态资源构建时已预压缩成 `.br` / `.gz`，由 `web` 容器直接回。
-- 端口、凭据在 `.env.compose` 里改（或用同名环境变量临时覆盖）。后端 `${VAR}` 只从这份取，不读 `baserust/.env`（那份给本机 `just dev` 用）。
+- 端口、凭据在 `.env.compose` 里改（派生项目自己的放 `.env.project`，后者优先；同名环境变量可临时覆盖）。后端 `${VAR}` 只从这两份取，不读 `baserust/.env`（那份给本机 `just dev` 用）。
+- 除了 nginx，其余端口只绑 `127.0.0.1`：pg / minio / nats 是默认口令或没有鉴权，dbhub 是拿数据库超级用户连的，不能对局域网敞开。要让别的机器连，设 `DEV_BIND=0.0.0.0`。
 
 baserust 改了 `nginx.conf` 之后，跑一下 `bash scripts/check-nginx-drift.sh` 看 `deploy/nginx.conf` 要不要同步。
 
@@ -54,11 +55,11 @@ baserust 改了 `nginx.conf` 之后，跑一下 `bash scripts/check-nginx-drift.
 
 ### 生产部署
 
-单机 docker compose,一键离线部署:本机 `just prod-init --name <项目名> --port <端口>`(只做一次,生成随机密码和密钥)→ `just prod-build --all`(构建并导出镜像、生成部署包)→ 把 `prod/update/` 传到服务器,执行里面的 `.run`。升级只重复后两步;换服务器有数据迁移脚本。详见 [scripts/prod/README.md](scripts/prod/README.md)。
+单机 docker compose,一键离线部署:本机 `just prod-init --name <项目名> --port <端口>`(只做一次,生成随机密码和密钥)→ `just prod-build --all`(构建并导出镜像、生成部署包)→ 把 `prod/update/` 传到服务器,执行里面的 `.run`。升级只重复后两步。服务器上每天自动备份,升级前再备份一次库;`rollback.sh` 退回上一版,`restore.sh` 从备份恢复;换服务器有数据迁移脚本。详见 [scripts/prod/README.md](scripts/prod/README.md)。
 
 ### 用底座起新项目
 
-`just new-project <项目名>` 建项目自己的总仓库、后端、前端(带着底座的历史);之后底座有更新,在项目里 `just sync-base` 合并过去。怎么改才好同步、冲突怎么处理,见 [docs/new-project.md](docs/new-project.md)。
+`just new-project <项目名>` 建项目自己的总仓库、后端、前端(带着底座的历史);每个项目自动分到一套自己的开发端口。之后底座有更新,在项目里 `just sync-base` 合并过去。怎么改才好同步、冲突怎么处理,见 [docs/new-project.md](docs/new-project.md)。
 
 ### 只起基础容器，后端 / 前端本机跑
 
@@ -70,7 +71,7 @@ cd basereact && pnpm dev   # 前端 :7621（读 basereact/.env，/api 代理到 
 
 `baserust/.env.example` 里的端口（pg 5821、minio 9862、nats 2224）和 compose 的默认端口一致，复制成 `.env` 就能连上。改了 `.env.compose` 里的端口，记得同步改 `baserust/.env`。
 
-`just` 的其他目标：`just up`（整栈）、`just ps`、`just down`。
+`just` 的其他目标：`just up`（整栈）、`just ps`、`just down`、`just check`（脚本和配置的静态检查，和 CI 一样）、`just test-scripts`（部署 / 备份 / 起项目等脚本的测试）。
 
 > 前端改完要看效果，日常更快的是本机 `pnpm dev`（见下文「本地联调」）；compose 适合整栈验收、给别人演示。
 
@@ -85,7 +86,9 @@ just e2e                                                          # 自己起后
 
 后端由 `e2e/scripts/backend.mjs` 在 `baserust/` 里编译、在 `e2e/` 里启动——读不到 `baserust/.env`，所以一定是内存模式（seed 自带 `admin` / `pwd`）。端口用 18237 / 17721，和日常开发的 8137 / 7621 错开；本机这两个端口上已经有服务时直接复用（方便开着服务反复跑）。CI 的 `e2e` job 跑同一套，失败时把 Playwright 的报告和 trace 传成 artifact。
 
-要对着已经跑起来的整栈验收（`docker compose up` 之后、或者部署好的环境），给一个地址即可，这时不会自己起服务：`E2E_BASE_URL=http://localhost just e2e`。
+**整栈版**：`just e2e-stack` 用 `compose.yaml` 构建并起全部服务（单独的 compose 项目和端口，不碰开发容器），对着 nginx 网关跑同一组用例，跑完清掉。Dockerfile、迁移镜像、SSR 的生产构建、nginx 的 app / idm 分流只有这里和上线时才会真的执行：动了它们、或者升了子模块指针之后跑一次。CI 每周跑一次，也能在 Actions 页手动触发（`full-stack.yml`）。
+
+要对着已经跑起来的整栈验收（`docker compose up` 之后、或者用开发账号部署的环境），给一个地址即可，这时不会自己起服务：`E2E_BASE_URL=http://localhost just e2e`。
 
 ## 拉取
 
@@ -105,7 +108,7 @@ git submodule update --init
 
 ```bash
 cd rust-idm
-git switch main          # 各仓库的分支见上表
+git switch master        # 各仓库的分支见上表
 # …改代码、提交、推送到 rust-idm 自己的远端…
 ```
 

@@ -56,6 +56,7 @@ printf '%s\r\n' \
   'CONTENT_DB_SYSTEM_PASSWORD="quoted # not comment" # 收尾引号之后是注释' \
   'SEARCH_DB_OWNER_PASSWORD=  spaced	' \
   'SEARCH_DB_PASSWORD="esc\"q\\b"' >"$WORK/stack/.env.compose"
+printf '%s\n' '# 注释行不读' >"$WORK/stack/.env.project"
 
 # docker 桩:记下调用,compose exec 转给测试 PG 容器(改连临时库)
 cat >"$WORK/bin/docker" <<STUB
@@ -143,6 +144,16 @@ for k in APP_DB_OWNER_USER APP_DB_SYSTEM_USER CONTENT_DB_OWNER_USER CONTENT_DB_S
          SEARCH_DB_OWNER_USER SEARCH_DB_SYSTEM_USER; do
   check "$k 仍是 compose 的缺省" "$(compose_default "$k")" "$(passed_value "$k")"
 done
+
+echo "▶ .env.project 优先于 .env.compose,环境变量更优先"
+env_file 'APP_DB_PASSWORD=from-compose' 'IDM_DB_PASSWORD=from-compose' 'OPS_DB_PASSWORD=from-compose'
+printf '%s\n' 'APP_DB_PASSWORD=from-project' 'OPS_DB_PASSWORD=from-project' >"$WORK/stack/.env.project"
+: >"$WORK/calls"
+run_just DRY=1 OPS_DB_PASSWORD=from-env || { cat "$WORK/out"; echo "FAIL DRY 跑失败"; exit 1; }
+check "两个文件都有:取 .env.project" from-project "$(passed_value APP_DB_PASSWORD)"
+check "只有 .env.compose 有" from-compose "$(passed_value IDM_DB_PASSWORD)"
+check "环境变量最优先" from-env "$(passed_value OPS_DB_PASSWORD)"
+: >"$WORK/stack/.env.project"
 
 echo "▶ 值里有 \$:不带引号 / 双引号报错(compose 会插值),单引号放行"
 for line in 'APP_DB_PASSWORD=pa$word' 'APP_DB_PASSWORD=${HOME}' 'APP_DB_PASSWORD="pa$word"' \

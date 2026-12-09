@@ -1,0 +1,52 @@
+name: Full stack
+
+# 用 compose.yaml 构建全部镜像、起整栈,对着 nginx 网关跑 e2e/ 的同一组冒烟(scripts/e2e-stack.sh,本机 just e2e-stack)。
+# Dockerfile、迁移镜像、SSR 的生产构建、nginx 的 app / idm 分流只有这里和上线时才会真的执行。
+# 要编译 Rust release 镜像,慢,所以不跟着每次提交跑:每周一次,升子模块指针、动 Dockerfile / compose / nginx 之后手动跑一次。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 19 * * 0'   # 周一 03:23(UTC+8)
+
+permissions:
+  contents: read
+
+concurrency:
+  group: full-stack-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    name: compose up + end-to-end smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          token: ${{ secrets.SUBMODULES_TOKEN || github.token }}
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: e2e/package.json
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: e2e/pnpm-lock.yaml
+      - name: Install e2e dependencies and browser
+        working-directory: e2e
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+      - name: Build, start and test the full stack
+        run: bash scripts/e2e-stack.sh
+      - name: Upload Playwright report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            e2e/playwright-report/
+            e2e/test-results/
+          retention-days: 7
+          if-no-files-found: ignore

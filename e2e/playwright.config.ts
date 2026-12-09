@@ -1,6 +1,10 @@
 import process from 'node:process'
+import { fileURLToPath } from 'node:url'
 import { defineConfig, devices } from '@playwright/test'
 
+// 派生项目有自己的一套端口(总仓库的 .env.project):用例会复用端口上已有的服务,和底座用同一个端口就可能测到别的项目。
+// 底座的 .env.project 里没有端口,用下面的缺省值;同名环境变量优先。
+process.loadEnvFile(fileURLToPath(new URL('../.env.project', import.meta.url)))
 // 端口避开日常开发用的 8137 / 7621:本机开着 `just dev` / `pnpm dev` 时也能跑。
 const backendPort = Number(process.env.E2E_BACKEND_PORT ?? 18237)
 const frontendPort = Number(process.env.E2E_FRONTEND_PORT ?? 17721)
