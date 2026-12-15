@@ -42,6 +42,10 @@ gh auth status                                  # 需要 GitHub CLI 已登录
 然后:
 - **改品牌**:`basereact/src/brand.tsx`(侧边栏名称 / 图标)、`basereact/src/i18n/locales/*/common.json` 的 `appTitle`、
   `basereact/public/` 下的图标。
+- **公开站的地址和样式**:公开站不放在 `/frontend/*` 下时,改 `basereact/src/site.ts`(首页、登录页、「还没加入任何组织」页的地址;
+  `/admin` 以外的页面在会话结束、没有组织时都跳到这里写的页面)。项目自己的主题变量(Tailwind 的 `@theme`)和全局样式写在
+  `basereact/src/styles/project.css`,底座里它是空的。这两个文件和 `brand.tsx` 一样是留给项目改的,别去改 `lib/` 下的跳转逻辑或
+  `styles.css`,同步时才不冲突。
 - **CI**:总仓库的 CI 要检出子模块。项目仓库是私有的,默认的 `GITHUB_TOKEN` 读不到另外两个仓库:
   在 `shop-stack` 的 Settings → Secrets 里加 `SUBMODULES_TOKEN`(能读 `shop-backend`、`shop-frontend` 的 fine-grained token)。
 - **部署**:`just prod-init --name shop --port 8081` → `just prod-build --all`(见 [scripts/prod/README.md](../scripts/prod/README.md))。

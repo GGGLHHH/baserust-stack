@@ -195,7 +195,8 @@ cat <<EOF
 ✅ 项目 $NAME 建好了:$DIR
   开发端口:整栈 $(port_of NGINX_PORT),后端 $(port_of BACKEND_DEV_PORT),前端 $(port_of FRONTEND_DEV_PORT),pg $(port_of PG_PORT)(全部在 .env.project)
   下一步:
-    1. 改品牌:basereact/src/brand.tsx、basereact/src/i18n/locales/*/common.json 的 appTitle、basereact/public/ 下的图标
+    1. 改品牌:basereact/src/brand.tsx、basereact/src/i18n/locales/*/common.json 的 appTitle、basereact/public/ 下的图标;
+       公开站换地址改 basereact/src/site.ts,项目样式写 basereact/src/styles/project.css
     2. 加业务:照 docs/new-project.md 的「怎么改才好同步」
     3. 部署:just prod-init --name $NAME --port <端口>,再 just prod-build --all
     4. 底座有更新时:./scripts/sync-base.sh
