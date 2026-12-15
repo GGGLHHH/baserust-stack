@@ -1,6 +1,6 @@
 # 前端 lint / 格式化换成 Oxlint + Oxfmt:设计与计划
 
-日期:2026-12-15。范围:先 basereact,全绿后再做 cadenza。状态:已完成,在 basereact 和 cadenza 的 `build/oxlint-oxfmt` 分支上;子模块指针等两个分支合并后再更新。
+日期:2026-12-15。范围:先 basereact,全绿后再做 cadenza。状态:已完成并合并(basereact #14、cadenza #30)。派生项目(cardlock)暂不同步,等用户决定。
 
 ## 为什么
 
