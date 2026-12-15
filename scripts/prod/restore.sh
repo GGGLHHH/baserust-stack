@@ -118,9 +118,11 @@ if [ -n "$FILES" ]; then
 fi
 
 # ── 换上去 ─────────────────────────────────────────────
-step "停 nginx / web / app / idm,换上恢复出来的数据"
+step "停 nginx / web / app / idm$(project_services | sed 's#^# / #' | tr -d '\n'),换上恢复出来的数据"
 trap - EXIT
-"${COMPOSE[@]}" stop nginx web app idm || die "停服务失败"
+# 项目钩子加的服务(project_services)也停:它们可能也在写库、写文件
+# shellcheck disable=SC2046  # 服务名不含空白
+"${COMPOSE[@]}" stop nginx web app idm $(project_services) || die "停服务失败"
 if [ -n "$DB" ]; then
   drop_db "$OLD_DB"
   # 还连着的(手动开的 psql、没停干净的)先断开,否则改不了名

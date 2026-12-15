@@ -16,14 +16,35 @@ need_root_and_docker() {
   docker info >/dev/null 2>&1 || die "用不了 docker:docker 服务在跑吗?"
 }
 
+# 项目钩子:派生项目自己的 compose 叠加层(自己的服务、镜像,见 scripts/prod/README.md「项目钩子」)。底座没有这个文件;
+# 部署目录里有它,compose 命令就多叠一层。哪一版有、哪一版没有,随那一版的配置走(见 copy_release)。
+PROJECT_COMPOSE=compose.project.yml
+
+# 某个配置目录的 compose 文件参数(-f …)。$1=目录(缺省当前目录;是当前目录时写相对路径)
+compose_files() {
+  local d="${1:-.}" p=
+  [ "$d" = . ] || p="$d/"
+  printf '%s\n' -f "${p}docker-compose.prod.yml" -f "${p}compose.web.yml"
+  [ ! -f "$d/$PROJECT_COMPOSE" ] || printf '%s\n' -f "$p$PROJECT_COMPOSE"
+}
+
 # 当前目录是部署目录:设 NAME(compose 项目名)、COMPOSE(命令)、COMPOSE_HINT(打印给人照抄的写法)。
 load_project() {
-  local f
+  local f files
   for f in .env docker-compose.prod.yml compose.web.yml; do [ -f "$f" ] || die "$PWD 不是部署目录(缺 $f)"; done
   NAME="$(env_of COMPOSE_PROJECT_NAME)"
   [ -n "$NAME" ] || die "$PWD/.env 里没有 COMPOSE_PROJECT_NAME"
-  COMPOSE=(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml)
-  COMPOSE_HINT="docker compose -p $NAME -f docker-compose.prod.yml -f compose.web.yml"
+  mapfile -t files < <(compose_files)
+  COMPOSE=(docker compose -p "$NAME" "${files[@]}")
+  COMPOSE_HINT="docker compose -p $NAME ${files[*]}"
+}
+
+# 项目钩子加的服务(compose.project.yml 里新加的,不含它改写的底座服务),每行一个;没有这个文件时什么都不输出。
+# 恢复、迁移导出时和 app / idm 一起停:它们可能也在写库、写文件。
+project_services() {
+  [ -f "$PROJECT_COMPOSE" ] || return 0
+  comm -13 <(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml config --services | sort) \
+           <("${COMPOSE[@]}" config --services | sort)
 }
 
 start_pg() {
@@ -51,12 +72,17 @@ order by 1 \\gexec"
 RELEASES=releases
 KEEP_RELEASES="${DEPLOY_KEEP_RELEASES:-3}"   # 连当前这版在内留几版
 RELEASE_FILES=(docker-compose.prod.yml compose.web.yml nginx.conf VERSION .env seed.prod.toml)
+# 可有可无的(项目钩子):这一版有就带上,没有就删掉目标里的 —— 退回没有它的版本时,部署目录里不能留着新版本的那份。
+OPTIONAL_RELEASE_FILES=("$PROJECT_COMPOSE")
 
 # 把一套配置从 $1 复制到 $2(部署包 → 版本目录、版本目录 → 部署目录)。
 copy_release() {
   local f
   mkdir -p "$2/keys" "$2/scripts/initdb"
   for f in "${RELEASE_FILES[@]}"; do cp "$1/$f" "$2/$f"; done
+  for f in "${OPTIONAL_RELEASE_FILES[@]}"; do
+    if [ -f "$1/$f" ]; then cp "$1/$f" "$2/$f"; else rm -f "$2/$f"; fi
+  done
   cp "$1/keys/prod-ed25519.pem" "$1/keys/prod-ed25519.pub.pem" "$2/keys/"
   # 不能删了目录重建:pg 容器挂载的是这个目录本身,删掉后容器里看到的是已删除的旧目录(空的)。只换里面的文件。
   find "$2/scripts/initdb" -mindepth 1 -delete
@@ -90,7 +116,9 @@ good_releases() {
 
 # 某一版的 compose 用到的全部镜像。$1=配置目录
 release_images() {
-  docker compose -p "$NAME" --project-directory "$1" -f "$1/docker-compose.prod.yml" -f "$1/compose.web.yml" config --images | sort -u
+  local files
+  mapfile -t files < <(compose_files "$1")
+  docker compose -p "$NAME" --project-directory "$1" "${files[@]}" config --images | sort -u
 }
 
 # 镜像都在本机才动手:缺一个就停在这里,不等到换了一半才发现,也不去连 Docker Hub。$1=配置目录 $2=缺了怎么办
@@ -104,10 +132,14 @@ require_images() {
 
 # 部署成功后的收尾:记下这一版可用,多出来的旧版本连同它们的自家镜像一起删掉。
 # 只按名字删本项目的镜像,不用 docker image prune(那是全机范围的,会清掉同机别的项目的镜像)。
+# 自家镜像 = 底座的 app / migrate / web,加上各版 compose 里以「项目名-」开头的(项目钩子的镜像,如 <项目名>-transcoder)。
 # 第三方镜像不删:同机别的项目可能在用。
 finish_release() {
-  local cur keep name repo img used
+  local cur keep name repo img used repos
   cur="$(current_release)"
+  # 删目录之前先记下各版用到的自家镜像:要清掉的那几版里可能有现在已经不用的项目镜像
+  repos="$(for name in "$RELEASES"/*/; do release_images "${name%/}" 2>/dev/null || true; done \
+    | sed -n "s#^\($NAME-[a-z0-9-]*\):.*#\1#p"; printf '%s\n' "$NAME-app" "$NAME-migrate" "$NAME-web")"
   touch "$RELEASES/$cur/.deployed"
   # 没部署成功过的(中途失败的包)不占名额,直接清掉
   keep=" $cur $({ good_releases | grep -vxF "$cur" || true; } | awk -v n="$((KEEP_RELEASES - 1))" 'NR <= n' | tr '\n' ' ') "
@@ -116,7 +148,7 @@ finish_release() {
     case "$keep" in *" $name "*) ;; *) rm -rf "${RELEASES:?}/$name" ;; esac
   done
   used="$(for name in $keep; do release_images "$RELEASES/$name"; done)" || return 0
-  for repo in "$NAME-app" "$NAME-migrate" "$NAME-web"; do
+  for repo in $(sort -u <<<"$repos"); do
     docker image ls --format '{{.Repository}}:{{.Tag}}' "$repo" | while read -r img; do
       grep -qxF "$img" <<<"$used" || docker image rm "$img" >/dev/null 2>&1 || true
     done
@@ -176,7 +208,8 @@ mount_stamps() {
 up_or_die() {
   "${COMPOSE[@]}" up -d --remove-orphans --wait --wait-timeout 300 "$@" && return 0
   "${COMPOSE[@]}" ps -a
-  "${COMPOSE[@]}" logs --tail=80 migrate app idm web nginx || true
+  # shellcheck disable=SC2046  # 服务名不含空白
+  "${COMPOSE[@]}" logs --tail=80 migrate app idm web nginx $(project_services 2>/dev/null) || true
   die "启动失败(上面是状态和日志)${START_FAILED_HINT:-}"
 }
 

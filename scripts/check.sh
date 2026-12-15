@@ -36,7 +36,7 @@ done
 step "开发 compose 能解析"
 docker compose config -q
 
-step "生产配置:init.sh 生成的 + 部署包的目录结构,compose 能解析、变量齐全"
+step "生产配置:init.sh 生成的 + 部署包的目录结构,compose 能解析、变量齐全(派生项目连同项目钩子)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 export ENV_PROD="$tmp/.env.prod" PROD_SECRETS="$tmp/secrets"
@@ -45,7 +45,14 @@ mkdir "$tmp/pkg"
 cp baserust/docker-compose.prod.yml deploy/prod/compose.web.yml "$tmp/pkg/"
 cp "$ENV_PROD" "$tmp/pkg/.env"
 pkg="$(cd "$tmp/pkg" && { pwd -W 2>/dev/null || pwd; })"
-docker compose -p citest --project-directory "$pkg" -f "$pkg/docker-compose.prod.yml" -f "$pkg/compose.web.yml" config -q
+files=(-f "$pkg/docker-compose.prod.yml" -f "$pkg/compose.web.yml")
+# 项目钩子(见 scripts/prod/README.md「项目钩子」):有就一起解析,.env 里也已经有 project.env.template 的配置项
+if [ -f deploy/prod/compose.project.yml ]; then
+  cp deploy/prod/compose.project.yml "$tmp/pkg/"
+  files+=(-f "$pkg/compose.project.yml")
+  echo "  带上了 deploy/prod/compose.project.yml"
+fi
+docker compose -p citest --project-directory "$pkg" "${files[@]}" config -q
 
 echo
 echo "✅ 全部通过"
