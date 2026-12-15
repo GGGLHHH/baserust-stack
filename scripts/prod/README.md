@@ -48,7 +48,8 @@
 | `./scripts/prod/build.sh app web` | 只构建 / 拉取指定的 | 指定的,不管有没有变化 |
 | `./scripts/prod/build.sh --all` | 全部 | 全部(新服务器首次部署用) |
 
-服务名:自家镜像 `app`(app + idm 共用)、`migrate`、`web`;第三方 `postgres` `nginx` `minio`(建桶的 minio-init 也用它,自带 mc)`nats`。
+服务名:自家镜像 `app`(app + idm 共用)、`migrate`、`web`;第三方 `postgres` `nginx` `minio`(建桶的 minio-init 也用它,自带 mc)`nats`;
+再加上[项目钩子](#项目钩子派生项目自己的服务镜像密钥)里的。
 
 - **默认走国内源**:基础镜像缺了从 DaoCloud / 1ms 镜像站拉下来再打上原名(gcr.io 的 distroless 走 DaoCloud),
   构建里的 apt / cargo / npm 分别走阿里云、rsproxy.cn、npmmirror。不想走:`BUILD_MIRROR=official ./scripts/prod/build.sh`。
@@ -64,6 +65,116 @@
   `release` 就是目录名,还原压缩过的调用栈:在 `basereact/` 里 `pnpm --silent resolve-stack ../prod/sourcemaps/<release> < stack.txt`。
 - `prod/images/` 保留全部镜像,是下次比较的基准,别删。
 
+## 项目钩子:派生项目自己的服务、镜像、密钥
+
+从底座派生的项目要多跑几个服务(转码、队列消费者、Redis……)时,**不改底座的部署脚本**,在总仓库的 `deploy/prod/` 下放这几个文件
+(底座里都没有,各自可有可无;没有时部署的行为和原来完全一样):
+
+| 文件 | 谁读 | 做什么 |
+|---|---|---|
+| `compose.project.yml` | build.sh 放进部署包,服务器上的全部脚本 | compose 叠加层,叠在 `docker-compose.prod.yml` + `compose.web.yml` 之上:加服务,也可以改底座的服务(加环境变量、依赖)。随版本走 |
+| `project-images` | build.sh | 项目自己构建的镜像:和 app / web 一样构建、打 tag、导出,只导出有变化的 |
+| `project.env.template` | init.sh(build.sh 核对) | 项目自己的配置项和密钥:生成 `.env.prod` 时接在底座的后面,值可以写随机值占位 |
+
+这几个文件只在项目里有,同步底座时不会冲突。
+
+### 例子:转码服务 + 媒体主密钥
+
+`deploy/prod/project-images`(Dockerfile 是后端仓库里新加的 `baserust/Dockerfile.transcoder`):
+
+```
+# 服务名     Dockerfile(从总仓库根目录算)     构建上下文   [Dockerfile 的 target]
+transcoder   baserust/Dockerfile.transcoder   baserust
+```
+
+`deploy/prod/compose.project.yml`:
+
+```yaml
+services:
+  transcoder:
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-transcoder:${TRANSCODER_IMAGE_TAG:-latest}
+    pull_policy: never
+    restart: unless-stopped
+    mem_limit: ${TRANSCODER_MEM_LIMIT:-1g}
+    environment:
+      MEDIA_KEY_SECRET: ${MEDIA_KEY_SECRET:?缺 MEDIA_KEY_SECRET,本机 init.sh --add-missing}
+      TRANSCODER_WORKERS: ${TRANSCODER_WORKERS:-2}
+    depends_on:
+      minio: { condition: service_healthy }
+    logging:
+      driver: json-file
+      options: { max-size: "20m", max-file: "5" }
+```
+
+`deploy/prod/project.env.template`:
+
+```
+# 媒体主密钥:32 字节,写成 64 个十六进制字符
+MEDIA_KEY_SECRET={{random_hex:64}}
+TRANSCODER_WORKERS=2
+```
+
+然后照常:`init.sh --add-missing`(已经有 `.env.prod` 的)或 `init.sh`(第一次)→ `build.sh` → 服务器上执行 `.run`。
+
+### compose.project.yml
+
+- **自家镜像**写成 `${COMPOSE_PROJECT_NAME:-baserust}-<服务名>:${<服务名>_IMAGE_TAG:-latest}`(服务名大写、横线换下划线,如
+  `media-worker` → `MEDIA_WORKER_IMAGE_TAG`),加 `pull_policy: never`。打包时占位换成这一版的 tag(镜像 ID 前 12 位),
+  和 app / web 一样:每一版的包指着自己那一版镜像,回滚就是换回上一版的配置。
+- **第三方镜像**(redis 之类)写死**固定版本**:不写 tag 或写 `latest` 打包时会停下。build.sh 和底座的第三方镜像一样拉下来、一起导出,
+  服务器不用连 Docker Hub。它的服务名(给 `build.sh <服务名>` 用)取镜像名的最后一段(`redis:7.4.1-alpine` → `redis`);
+  和底座用的是同一个镜像就不再单独算。
+- **配置**:compose 用同目录的 `.env` 做插值,`${MEDIA_KEY_SECRET}` 直接能用;写成 `${…:?说明}` 漏配时起不来、报得清楚。
+  只在 `environment` 里点名要的几项,别 `env_file: .env`:整份 `.env` 里有全部数据库密码(最小权限,见 `docker-compose.prod.yml` 的文件头)。
+- **随版本走**:部署包里有它,就存进那一版的 `releases/<包名>/`。退回没有它的版本时部署目录里的会删掉,项目服务被
+  `--remove-orphans` 撤掉;再回到新版本又起来。
+- 部署、回滚、恢复、备份、迁移导入导出里的 compose 命令都会带上 `-f compose.project.yml`,部署完打印的命令也带上。
+  **手敲 compose 命令时要自己加**(本文其他地方的示例命令都没写它)。
+- 恢复(`restore.sh`)和迁移导出(`migrate-export.sh`)会把它**新加的**服务和 app / idm 一起停掉(它们可能也在写库、写文件),之后一起起来。
+- 清理旧版本时,以 `<项目名>-` 开头的项目镜像和底座的自家镜像一样按版本清;第三方镜像不删。
+- **底座管不到、要项目自己负责的**:
+  - 项目服务自己存的数据(自己的数据卷、`data/` 下新加的目录):备份、恢复、迁移只管 postgres 和 MinIO。能放进库和 MinIO 的就放进去。
+  - 健康检查:`up --wait` 等有 healthcheck 的变健康,没有的只等到 running;经网关的检查只走底座的三个地址。给项目服务写上 healthcheck。
+  - 单文件挂载的配置文件:内容变了 compose 看不出来、不会重建容器(底座的 nginx.conf、密钥是部署脚本特地处理的)。
+    项目服务的配置走环境变量,或者打进镜像。
+  - 要用新的数据库账号 / schema:建库脚本在后端仓库(`baserust/scripts/initdb`),照那里的写法加。
+
+### project-images
+
+- 每行 `服务名 Dockerfile 构建上下文 [target]`,空白分隔,`#` 起是注释。路径从总仓库根目录算,不能有空格。
+- 服务名:小写字母、数字、横线,字母开头,不能和底座的服务重名(`app migrate web postgres nginx minio nats`)。镜像名是 `<项目名>-<服务名>`。
+- `compose.project.yml` 里必须用到它的 tag 占位,否则打包前就停下(名字写错时最常见)。
+- 构建方式和自家镜像一样:linux/amd64、`--provenance=false`(内容没变 ID 就不变,才能「没变化就不导出」);国内源模式下传
+  `APT_MIRROR` / `CARGO_MIRROR` / `NPM_REGISTRY` 三个 build arg(Dockerfile 里声明了才用得上,没声明的 docker 只提示一句);
+  构建上下文是 `baserust` 的,和后端一样拿到 `idm-src` / `content-src` 两个构建上下文(子模块的源码,不连 GitHub)。
+  Dockerfile 的 `FROM` 本机没有时按国内源拉。
+- `build.sh` 默认只导出和上次相比有变化的,`build.sh transcoder` 只构建、导出它,`--all` 全部。部署包的 `VERSION` 里也列出它。
+
+### project.env.template
+
+- 每行 `键=值`,或 `#` 注释、空行。值原样写进 `.env.prod`,写法和 `.env` 一样。
+- 值里的随机值占位(同一行可以有几个,每个各生成一次;N 是 1–1024):
+
+  | 占位 | 生成 | 适合 |
+  |---|---|---|
+  | `{{random:N}}` | N 个字母和数字(`A-Z a-z 0-9`) | 密码 |
+  | `{{random_hex:N}}` | N 个十六进制字符 | 「32 字节密钥,十六进制」写 `{{random_hex:64}}` |
+  | `{{random_base64:N}}` | N 字节随机数据的 base64(标准字母表,带 `=` 补位) | 「32 字节密钥,base64」写 `{{random_base64:32}}` |
+
+  别的 `{{…}}` 都算写错。要两个配置项用同一个随机值(如密码和含密码的连接串),只生成一个,另一个在 compose 里拼:
+  `REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0`。
+- 值写成 `CHANGE-ME`:原样留着让人手填(第三方平台的 key 之类),init.sh 会提示;填好之前 build.sh 不打包。
+- 键不能和底座的配置项重名(`baserust/.env.prod` 里有的,以及 `COMPOSE_PROJECT_NAME`、`DEPLOY_DIR`),也不能写两遍:
+  都在生成之前报错,`.env.prod` 不动。要改底座配置项的值,直接改 `.env.prod`。
+- 第一次 `init.sh`:接在底座的配置后面(注释、空行原样带上);`--force` 连它们一起重新生成。
+- 模板里加了新的键:`init.sh --add-missing` 只补 `.env.prod` 里没有的,已有的值一个不动(和底座加了新配置项是同一条命令)。
+  漏了这一步,`build.sh` 会停下提示。
+- 要换项目的某个密钥:`--rotate` 只认底座的 jwt / db / minio。从 `.env.prod` 删掉那一行再 `--add-missing`,或直接手改。
+  注意 `--rotate db` 会换掉所有以 `_DB_PASSWORD` / `_DB_OWNER_PASSWORD` / `_DB_SYSTEM_PASSWORD` 结尾的项,项目自己的同样格式的也在内。
+
+测试:`scripts/tests/project-hooks.test.sh`(lib.sh、build.sh,Git Bash 也能跑)、`init.test.sh` 的项目钩子一节、
+`deploy-lifecycle.test.sh` 的第 7、8 步(真起容器:部署、回滚到没有它的版本、导出导入)。`just check` 在有 `compose.project.yml` 时连它一起解析。
+
 ## 部署做了什么(deploy.sh,由 .run 自动调用)
 
 1. 检查:root 用户(私钥要改属主给容器用户)、docker、compose ≥ 2.20、包是否完整、`.env` 里有没有没改的 `CHANGE-ME`、
@@ -72,7 +183,7 @@
 3. 升级时**先备份一次数据库**(服务照常在跑;`DEPLOY_SKIP_BACKUP=1` 跳过)。备份失败就停下,什么都没改。
    从多租户之前的版本升级(idm 里有账号表、还没有成员关系表)会在这之前先停 app / idm,并在 `DEPLOY_DIR` 留标记
    `.pending-rebuild-search`(第 7 步用)。
-4. 把 compose、`.env`、nginx 配置、密钥、超管账号文件、建库脚本存进 `DEPLOY_DIR/releases/<包名>/`,再装到 `DEPLOY_DIR`
+4. 把 compose(有[项目钩子](#项目钩子派生项目自己的服务镜像密钥)时连同 `compose.project.yml`)、`.env`、nginx 配置、密钥、超管账号文件、建库脚本存进 `DEPLOY_DIR/releases/<包名>/`,再装到 `DEPLOY_DIR`
    (默认 `/opt/<项目名>/prod`,只有 root 能进)。私钥和超管账号文件只给容器用户(uid 10001)读。
 5. 起 pg,执行建库脚本补齐各 schema 的 role:initdb 只在空卷首次启动时跑,后来新加的 schema 靠这一步补上;
    密码(含超级用户)按 `.env` 重设,`.env` 是密码的唯一来源。接着(**迁移之前**)做多租户的账号拆分
@@ -314,7 +425,7 @@ idm 里的 owner 授予留着:没有映射就没有权限;要连后台列表里�
 `DELETE FROM idm.user_roles ur USING idm.roles r WHERE ur.role_id = r.id AND r.name = 'owner';`,再跑一次 `rebuild_search`(见上一节)。
 旧版要求超管**只有一个**:回滚前若任命过多个,先按上一节的 SQL 只留一个。
 
-服务器上手动操作 compose:
+服务器上手动操作 compose(有项目钩子时在 `compose.web.yml` 后面加 `-f compose.project.yml`,部署完打印的命令里有):
 
 ```bash
 cd /opt/<项目名>/prod
