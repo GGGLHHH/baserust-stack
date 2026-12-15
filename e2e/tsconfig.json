@@ -1,0 +1,13 @@
+{
+  // 只给编辑器和类型检查用,Playwright 自己转译,不读输出配置。
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "include": ["playwright.config.ts", "tests"]
+}

@@ -25,5 +25,19 @@
       "path": "cadenza"
     }
   ],
-  "settings": {}
+  "settings": {
+    // 第三方源码不在这里改,不需要 Tailwind 的改写建议(这两项在多根工作区里只认这个文件)
+    "tailwindCSS.files.exclude": [
+      "**/.git/**",
+      "**/node_modules/**",
+      "**/src/primitives/**",
+      "**/components/reactbits/**",
+      "**/lint-fixtures/**",
+      "**/src/components/ui/**"
+    ],
+    "json.schemaDownload.trustedDomains": {
+      "https://ui.shadcn.com": true,
+      "https://openapi.vercel.sh": true
+    }
+  }
 }
