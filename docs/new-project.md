@@ -50,6 +50,48 @@ gh auth status                                  # 需要 GitHub CLI 已登录
   在 `shop-stack` 的 Settings → Secrets 里加 `SUBMODULES_TOKEN`(能读 `shop-backend`、`shop-frontend` 的 fine-grained token)。
 - **部署**:`just prod-init --name shop --port 8081` → `just prod-build --all`(见 [scripts/prod/README.md](../scripts/prod/README.md))。
   同一台服务器上多个项目:项目名、端口不同即可,compose 项目名、目录、容器名、镜像名都按项目名区分。
+  项目自己的服务、镜像、密钥见下面的[项目钩子](#项目钩子加自己的服务镜像密钥)。
+
+## 项目钩子:加自己的服务、镜像、密钥
+
+项目要多跑几个服务(转码、队列消费者、Redis……)、多几个密钥时,**别改底座的部署脚本和 compose**(改了每次同步都冲突),
+在总仓库的 `deploy/prod/` 下放这三个文件。底座里没有它们,同步时不会冲突;部署脚本看到了就带上,没有就和底座一模一样。
+
+| 文件 | 做什么 |
+|---|---|
+| `compose.project.yml` | compose 叠加层,叠在底座的两份生产 compose 之上:加服务(也能给底座的服务加环境变量、依赖)。进部署包、随版本走,回滚到没有它的版本时项目服务自动撤掉 |
+| `project-images` | 项目自己构建的镜像,每行「服务名 Dockerfile 构建上下文 [target]」。`build.sh` 照 app / web 的方式构建、按镜像 ID 打 tag、只导出有变化的 |
+| `project.env.template` | 项目的配置项和密钥,每行「键=值」,值可以写随机值占位(`{{random:N}}` / `{{random_hex:N}}` / `{{random_base64:N}}`)。`init.sh` 生成 `.env.prod` 时接在底座的后面,`init.sh --add-missing` 只补缺的 |
+
+例:转码服务 `transcoder`(Dockerfile 在后端仓库新加的 `baserust/Dockerfile.transcoder`)+ 媒体主密钥 `MEDIA_KEY_SECRET`。
+
+```
+# deploy/prod/project-images
+transcoder   baserust/Dockerfile.transcoder   baserust
+```
+
+```yaml
+# deploy/prod/compose.project.yml
+services:
+  transcoder:
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-transcoder:${TRANSCODER_IMAGE_TAG:-latest}   # tag 占位,打包时换成这一版的
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      MEDIA_KEY_SECRET: ${MEDIA_KEY_SECRET:?缺 MEDIA_KEY_SECRET,本机 init.sh --add-missing}
+    depends_on:
+      minio: { condition: service_healthy }
+```
+
+```
+# deploy/prod/project.env.template
+# 媒体主密钥:32 字节,64 个十六进制字符
+MEDIA_KEY_SECRET={{random_hex:64}}
+```
+
+之后照常 `just prod-init ...`(已经有 `.env.prod` 的用 `./scripts/prod/init.sh --add-missing`)→ `just prod-build` → 服务器上执行 `.run`。
+完整规则(镜像 tag 占位怎么写、第三方镜像要固定版本、哪些事底座不管 —— 比如项目服务自己存的数据不在备份里)见
+[scripts/prod/README.md「项目钩子」](../scripts/prod/README.md#项目钩子派生项目自己的服务镜像密钥)。
 
 ## 同步底座更新
 
