@@ -4,8 +4,9 @@
 #   bash migrate-export.sh                    项目目录取 /opt/*/prod 里唯一的那个
 #   bash migrate-export.sh /opt/shop/prod     指定项目目录
 #
-# ⚠️ 会停掉 app / idm / web / nginx 并保持停止(网站从这时起不可用),保证导出的是一致的数据。
-#    搬迁失败要回滚:进项目目录执行 docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml up -d
+# ⚠️ 会停掉 app / idm / web / nginx(还有项目钩子 compose.project.yml 加的服务)并保持停止(网站从这时起不可用),
+#    保证导出的是一致的数据。搬迁失败要回滚:照最后打印的命令 up -d。
+# 只导出库和 MinIO 文件:项目自己的服务另存在别处的数据(自己的数据卷 / 目录)不在里面,要自己搬。
 # 产出:/opt/<项目名>-migrate/<项目名>-data.tar(数据库整库 + 各表行数 + MinIO 文件)。
 # 不导出 NATS:JetStream 里的事件都来自发件箱表,两边都只留 7 天;新服务器导入时清空 JetStream、让发件箱把这 7 天的
 # 重发一遍,「已发布、下游还没消费」的也就不会丢。
@@ -31,6 +32,12 @@ NAME="$(env_of COMPOSE_PROJECT_NAME)"
 [ -n "$NAME" ] || die "$DIR/.env 里没有 COMPOSE_PROJECT_NAME"
 PGU="$(env_of POSTGRES_USER)"; PGD="$(env_of POSTGRES_DB)"
 COMPOSE=(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml)
+EXTRA=()   # 项目钩子:compose.project.yml 新加的服务
+if [ -f compose.project.yml ]; then
+  COMPOSE+=(-f compose.project.yml)
+  mapfile -t EXTRA < <(comm -13 <(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml config --services | sort) \
+                                <("${COMPOSE[@]}" config --services | sort))
+fi
 OUT_DIR="${MIGRATE_OUT:-/opt/$NAME-migrate}"
 OUT="$OUT_DIR/$NAME-data.tar"
 
@@ -39,8 +46,8 @@ mkdir -p "$OUT_DIR"
 free_kb=$(df -Pk "$OUT_DIR" | awk 'NR == 2 { print $4 }')
 [ "$free_kb" -gt "$need_kb" ] || die "$OUT_DIR 所在分区空间不够:要约 $((need_kb / 1024)) MB,只有 $((free_kb / 1024)) MB"
 
-step "停掉 app / idm / web / nginx(保持停止)"
-"${COMPOSE[@]}" stop nginx web app idm
+step "停掉 app / idm / web / nginx${EXTRA[*]:+ / ${EXTRA[*]}}(保持停止)"
+"${COMPOSE[@]}" stop nginx web app idm ${EXTRA[@]+"${EXTRA[@]}"}
 
 WORK="$(mktemp -d "$OUT_DIR/.export.XXXX")"
 trap 'rm -rf "$WORK"' EXIT

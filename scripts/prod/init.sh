@@ -18,6 +18,11 @@
 #   --bind    nginx 端口绑在服务器的哪个地址。缺省 127.0.0.1:外层代理(1Panel)就在这台服务器上,公网连不到这个端口。
 #             外层代理在另一台机器 → 内网网卡地址;前面没有代理、直接对外 → 0.0.0.0(同时把 TRUSTED_PROXY_HOPS 设成 1)
 #   --domain  前端域名,写进 CORS 白名单(前后端同源时可不填)
+#
+# 项目钩子:派生项目有 deploy/prod/project.env.template 时,里面的配置项接在底座的后面写进 .env.prod
+# (--add-missing 时只补缺的)。每行「键=值」,值里可以写随机值占位(见下面的 expand_placeholders):
+#   MEDIA_KEY_SECRET={{random_hex:64}}
+# 写成 CHANGE-ME 的原样留着,要人手填(填好之前 build.sh 不打包)。PROJECT_HOOKS_DIR=<目录> 换个地方找它(测试用)。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
@@ -52,10 +57,70 @@ ENV_OUT="${ENV_PROD:-.env.prod}"
 SECRETS="${PROD_SECRETS:-prod-secrets}"
 TEMPLATE=baserust/.env.prod
 SEED_TEMPLATE=baserust/seed.prod.toml.example
+PROJECT_TEMPLATE="${PROJECT_HOOKS_DIR:-deploy/prod}/project.env.template"
 [ -f "$TEMPLATE" ] || die "缺 $TEMPLATE(先 git submodule update --init)"
 command -v openssl >/dev/null || die "需要 openssl"
 
 rand() { openssl rand -hex "${1:-24}"; }
+
+# ── 项目钩子:project.env.template ─────────────────────
+# 值里的占位换成随机值,同一行可以有几个,每个各生成一次:
+#   {{random:N}}         N 个字母和数字(A-Z a-z 0-9),适合密码
+#   {{random_hex:N}}     N 个十六进制字符(0-9 a-f)
+#   {{random_base64:N}}  N 字节随机数据的 base64(标准字母表,带 = 补位),适合「32 字节密钥,base64 编码」这类
+# N 是 1–1024。别的 {{…}} 都算写错了,报错。
+# 结果放在 EXPANDED 里(不用 $(...):里面 die 只退出子 shell,外面照样往下走)。
+expand_placeholders() { # $1=值 $2=键(报错用)
+  local v="$1" kind n gen
+  while [[ "$v" =~ \{\{([a-z_0-9]+):([0-9]+)\}\} ]]; do
+    kind="${BASH_REMATCH[1]}"; n="$((10#${BASH_REMATCH[2]}))"
+    [ "$n" -ge 1 ] && [ "$n" -le 1024 ] || die "$PROJECT_TEMPLATE 的 $2:{{$kind:$n}} 的长度要在 1–1024"
+    case "$kind" in
+      random)
+        gen=
+        while [ "${#gen}" -lt "$n" ]; do gen+="$(openssl rand -base64 $((n * 2)) | tr -dc 'A-Za-z0-9')"; done
+        gen="${gen:0:n}" ;;
+      random_hex) gen="$(openssl rand -hex $(((n + 1) / 2)))"; gen="${gen:0:n}" ;;
+      random_base64) gen="$(openssl rand -base64 "$n" | tr -d '\r\n')" ;;
+      *) die "$PROJECT_TEMPLATE 的 $2:不认识的占位 {{$kind:…}}(只有 random / random_hex / random_base64)" ;;
+    esac
+    v="${v/"${BASH_REMATCH[0]}"/"$gen"}"
+  done
+  case "$v" in *'{{'*|*'}}'*) die "$PROJECT_TEMPLATE 的 $2:占位写错了(要写成 {{random:32}} 这样):$1" ;; esac
+  EXPANDED="$v"
+}
+
+# 读项目模板、检查格式,每行一项放进 PROJECT_ITEMS:「key <键>=<值>」或「line <原样的注释 / 空行>」。
+# 键不能和底座模板(或 init.sh 自己写的)重名:.env 里同一个键出现两次,哪个生效全看读的人,不如一开始就拦下。
+# (不用关联数组:macOS 自带的 bash 3.2 没有)
+PROJECT_ITEMS=()
+read_project_template() {
+  local line key n=0 base_keys seen=" "
+  [ -f "$PROJECT_TEMPLATE" ] || return 0
+  base_keys=" COMPOSE_PROJECT_NAME DEPLOY_DIR $(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$TEMPLATE" | tr -d '\r' | tr '\n' ' ') "
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1)); line="${line%$'\r'}"
+    if [[ "$line" =~ ^[[:space:]]*(#.*)?$ ]]; then PROJECT_ITEMS+=("line $line"); continue; fi
+    [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || die "$PROJECT_TEMPLATE 第 $n 行要写成「键=值」或 # 注释:$line"
+    key="${line%%=*}"
+    case "$base_keys" in *" $key "*) die "$PROJECT_TEMPLATE 第 $n 行:$key 和底座的配置项重名,换个名字(底座的值改 .env.prod)" ;; esac
+    case "$seen" in *" $key "*) die "$PROJECT_TEMPLATE 第 $n 行:$key 写了两遍" ;; esac
+    seen+="$key "
+    PROJECT_ITEMS+=("key $line")
+  done <"$PROJECT_TEMPLATE"
+}
+# 要人手填的项目配置(值里有 CHANGE-ME),生成 / 补完之后提示
+PROJECT_MANUAL=()
+project_line() { # $1=模板里的「键=值」:PROJECT_LINE 设成占位换成随机值之后的
+  local key="${1%%=*}" v="${1#*=}"
+  case "$v" in *CHANGE-ME*) PROJECT_MANUAL+=("$key") ;; esac
+  expand_placeholders "$v" "$key"
+  PROJECT_LINE="$key=$EXPANDED"
+}
+manual_hint() {
+  [ "${#PROJECT_MANUAL[@]}" -eq 0 ] \
+    || echo "  ⚠️ 项目的配置项要你手填(现在是 CHANGE-ME,填好之前 build.sh 不打包):${PROJECT_MANUAL[*]}"
+}
 gen_jwt_keys() {
   mkdir -p "$SECRETS/keys"
   openssl genpkey -algorithm ed25519 -out "$SECRETS/keys/prod-ed25519.pem" 2>/dev/null
@@ -92,6 +157,8 @@ if [ -n "$ROTATE" ]; then
   exit 0
 fi
 
+read_project_template
+
 # ── 升级:只补缺的配置项 ───────────────────────────────
 # 底座加了新配置(如多租户拆出的 owner / system 数据库账号),老的 .env.prod 里没有;--force 会把全部
 # 密码和密钥换掉,所以单独补:模板里有、.env.prod 里没有的键追加到末尾,CHANGE-ME 换成随机值。
@@ -120,6 +187,15 @@ if [ -n "$ADD_MISSING" ]; then
     esac
     added+=("$key")
   done < "$TEMPLATE"
+  # 项目模板里的:缺哪个补哪个,占位照样生成随机值
+  for item in ${PROJECT_ITEMS[@]+"${PROJECT_ITEMS[@]}"}; do
+    [[ "$item" = "key "* ]] || continue
+    item="${item#key }"; key="${item%%=*}"
+    grep -q "^$key=" "$ENV_OUT" && continue
+    project_line "$item"
+    lines+=("$PROJECT_LINE")
+    added+=("$key")
+  done
   if [ "${#added[@]}" -eq 0 ]; then
     echo "✅ $ENV_OUT 不缺配置项,没有改动"
     exit 0
@@ -131,6 +207,7 @@ if [ -n "$ADD_MISSING" ]; then
   } >> "$ENV_OUT"
   chmod 600 "$ENV_OUT"
   echo "✅ 补上了 ${#added[@]} 项:${added[*]}"
+  manual_hint
   for key in ${review[@]+"${review[@]}"}; do
     case "$key" in
       NGINX_BIND) echo "  看一眼 NGINX_BIND:先留空(绑所有网卡,和原来一样)。外层代理(1Panel)就在同一台服务器上的,改成 127.0.0.1 更安全" ;;
@@ -177,6 +254,19 @@ echo "▶ 生成 $ENV_OUT"
 if left="$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=.*CHANGE-ME' "$ENV_OUT.tmp" | cut -d= -f1)"; then
   die "生成后仍有 CHANGE-ME,模板格式变了?($(echo $left))"
 fi
+# 项目的配置项接在后面(注释、空行原样带上);它们的 CHANGE-ME 是留给人填的,不在上面的检查里
+if [ "${#PROJECT_ITEMS[@]}" -gt 0 ]; then
+  {
+    echo
+    echo "# ── 项目($PROJECT_TEMPLATE)──"
+    for item in "${PROJECT_ITEMS[@]}"; do
+      case "$item" in
+        "line "*) printf '%s\n' "${item#line }" ;;
+        "key "*) project_line "${item#key }"; printf '%s\n' "$PROJECT_LINE" ;;
+      esac
+    done
+  } >>"$ENV_OUT.tmp"
+fi
 mv -f "$ENV_OUT.tmp" "$ENV_OUT"
 chmod 600 "$ENV_OUT"
 
@@ -195,6 +285,7 @@ chmod 600 "$SECRETS/seed.prod.toml"
 echo
 echo "✅ 生产配置已生成(都在 .gitignore 里)"
 echo "  项目名 $NAME,服务器目录 /opt/$NAME/prod,nginx 监听 $BIND:$PORT"
+manual_hint
 if [ "$BIND" = 0.0.0.0 ]; then
   echo "  nginx 直接对外:TRUSTED_PROXY_HOPS 已设成 1。前面其实还有代理的话改回 2,并用云安全组挡住公网直连这个端口"
 fi

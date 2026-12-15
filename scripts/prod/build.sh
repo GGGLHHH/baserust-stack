@@ -2,7 +2,7 @@
 # 本机打离线部署包:构建自家镜像(linux/amd64),和第三方镜像一起导出;部署包和镜像分开放在 prod/ 下。
 #
 #   ./scripts/prod/build.sh              构建全部,只导出和上次导出相比有变化的镜像
-#   ./scripts/prod/build.sh app web      只构建并导出指定的服务(服务名见下面的 SERVICES)
+#   ./scripts/prod/build.sh app web      只构建并导出指定的服务(服务名见下面的 SERVICES,加上项目钩子里的)
 #   ./scripts/prod/build.sh --all        构建并导出全部(新服务器首次部署用)
 #   BUILD_MIRROR=official ./scripts/prod/build.sh   不走国内源(默认走:Docker Hub / gcr.io / Debian / crates.io / npm)
 #
@@ -17,17 +17,69 @@
 # 自家镜像的 tag 是镜像 ID 的前 12 位,打包时写进包里的 compose:服务器上每一版各有各的镜像,能退回上一版,缺了会当场报错。
 # 第三方镜像(postgres / nginx / minio / nats)也一起导出:服务器不用连 Docker Hub。版本取自 docker-compose.prod.yml。
 # 包里的 .env 来自本机 .env.prod(含全部生产密钥),只在本机和服务器之间传,别外传。
+# 项目钩子(派生项目自己的服务、镜像,底座里没有;见 scripts/prod/README.md「项目钩子」),在 deploy/prod/ 下:
+#   compose.project.yml   进部署包,叠在两份 compose 之上;里面自家镜像的 tag 占位照样换成这一版的,第三方镜像一起导出
+#   project-images        项目自己构建的镜像,每行「服务名 Dockerfile 构建上下文 [target]」,和自家镜像一样构建、打 tag、导出
+#   PROJECT_HOOKS_DIR=<目录>   换个地方找这几个文件(测试用)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
 die() { echo "❌ $*" >&2; exit 1; }
 
-# 服务名 → 镜像名 → 来源。build:<上下文目录>:<Dockerfile 的 target>;pull = 第三方镜像。
-# 镜像名(IMAGES)读到项目名后才定:自家的和两份 compose 里的 image: 一致,第三方的从 compose 里取。
+# 每个服务一列:KINDS 是来源(build = 自家构建,pull = 第三方镜像);build 的再看构建上下文、Dockerfile、
+# Dockerfile 的 target(空 = 最后一个阶段)。REFS 是第三方镜像的名字(从 compose 里取)。
+# 自家镜像名读到项目名后才定(IMAGES):<项目名>-<服务名>,和 compose 里的 image: 一致。
 COMPOSE_PROD=baserust/docker-compose.prod.yml
 COMPOSE_WEB=deploy/prod/compose.web.yml
 SERVICES=(app migrate web postgres nginx minio nats)
-SOURCES=(build:baserust:runtime build:baserust:migrate build:basereact:runner pull pull pull pull)
+KINDS=(build build build pull pull pull pull)
+CONTEXTS=(baserust baserust basereact "" "" "" "")
+DOCKERFILES=(baserust/Dockerfile baserust/Dockerfile basereact/Dockerfile "" "" "" "")
+BUILD_TARGETS=(runtime migrate runner "" "" "" "")
+REFS=()
+for svc in "${SERVICES[@]}"; do
+  case "$svc" in app|migrate|web) REFS+=(""); continue ;; minio) repo=pgsty/minio ;; *) repo="$svc" ;; esac
+  ref="$(sed -n "s#^ *image: *\($repo:[^ ]*\).*#\1#p" "$COMPOSE_PROD" | sort -u)"
+  [ "$(wc -w <<<"$ref")" -eq 1 ] || die "$COMPOSE_PROD 里 $repo 的镜像应当正好是一个固定版本,现在是:${ref:-没有}"
+  REFS+=("$ref")
+done
+
+# 自家镜像在 compose 里的 tag 占位:${<服务名大写,横线换下划线>_IMAGE_TAG:-latest},打包时换成这一版的 tag。
+tag_var() { echo "$(tr 'a-z-' 'A-Z_' <<<"$1")_IMAGE_TAG"; }
+
+# ── 项目钩子 ───────────────────────────────────────────
+HOOKS="${PROJECT_HOOKS_DIR:-deploy/prod}"
+COMPOSE_PROJECT="$HOOKS/compose.project.yml"
+PROJECT_IMAGES="$HOOKS/project-images"
+if [ -f "$PROJECT_IMAGES" ]; then
+  [ -f "$COMPOSE_PROJECT" ] || die "有 $PROJECT_IMAGES,却没有 $COMPOSE_PROJECT:项目镜像要在那里面用上"
+  n=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    n=$((n + 1))
+    line="${line%$'\r'}"; line="${line%%#*}"
+    read -r svc df ctx target extra <<<"$line" || true
+    [ -n "${svc:-}" ] || continue
+    [ -n "${ctx:-}" ] && [ -z "${extra:-}" ] || die "$PROJECT_IMAGES 第 $n 行要写成「服务名 Dockerfile 构建上下文 [target]」:$line"
+    [[ "$svc" =~ ^[a-z][a-z0-9-]*$ ]] || die "$PROJECT_IMAGES 第 $n 行:服务名只能用小写字母、数字和横线,且以字母开头:$svc"
+    case " ${SERVICES[*]} " in *" $svc "*) die "$PROJECT_IMAGES 第 $n 行:服务 $svc 已经有了(和底座的重名,或者写了两遍)" ;; esac
+    [ -f "$df" ] || die "$PROJECT_IMAGES 第 $n 行:没有 Dockerfile $df(路径从总仓库根目录算)"
+    [ -d "$ctx" ] || die "$PROJECT_IMAGES 第 $n 行:没有构建上下文目录 $ctx(路径从总仓库根目录算)"
+    grep -qF "\${$(tag_var "$svc"):-latest}" "$COMPOSE_PROJECT" \
+      || die "$COMPOSE_PROJECT 里没用到 $svc 的镜像:要写成 image: \${COMPOSE_PROJECT_NAME:-baserust}-$svc:\${$(tag_var "$svc"):-latest}"
+    SERVICES+=("$svc"); KINDS+=(build); CONTEXTS+=("$ctx"); DOCKERFILES+=("$df"); BUILD_TARGETS+=("${target:-}"); REFS+=("")
+  done <"$PROJECT_IMAGES"
+fi
+# compose.project.yml 里写死的镜像(不带 ${…} 的 image:)是第三方镜像,和底座的第三方镜像一样一起导出。
+# 服务名(build.sh <服务名> 用)取镜像名的最后一段:redis:7.4.1-alpine → redis。和底座用同一个镜像的不再算一遍。
+if [ -f "$COMPOSE_PROJECT" ]; then
+  for ref in $(sed -n "s/^ *image: *[\"']\{0,1\}\([^ \"']*\).*/\1/p" "$COMPOSE_PROJECT" | tr -d '\r' | { grep -v '[$]{' || true; } | sort -u); do
+    [[ "$ref" =~ :.*[0-9] ]] || die "$COMPOSE_PROJECT 里的 $ref 要写成固定版本(如 redis:7.4.1-alpine),不能不写或写 latest"
+    case " ${REFS[*]} " in *" $ref "*) continue ;; esac
+    svc="${ref%:*}"; svc="${svc##*/}"
+    case " ${SERVICES[*]} " in *" $svc "*) die "$COMPOSE_PROJECT 的第三方镜像 $ref 和已有的服务 $svc 重名(同一个镜像换了版本?和底座用同一个版本)" ;; esac
+    SERVICES+=("$svc"); KINDS+=(pull); CONTEXTS+=(""); DOCKERFILES+=(""); BUILD_TARGETS+=(""); REFS+=("$ref")
+  done
+fi
 
 index_of() {
   local i
@@ -66,13 +118,17 @@ for f in "$SECRETS/keys/prod-ed25519.pem" "$SECRETS/keys/prod-ed25519.pub.pem" "
 done
 NAME="$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$ENV_PROD" | tail -n 1 | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")"
 [ -n "$NAME" ] || die "$ENV_PROD 里没有 COMPOSE_PROJECT_NAME"
+# 项目钩子的配置项(project.env.template)要先补进 .env.prod:漏了 compose 起不来,在这里就停下
+if [ -f "$HOOKS/project.env.template" ]; then
+  for key in $(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$HOOKS/project.env.template"); do
+    grep -q "^$key=" "$ENV_PROD" || die "$ENV_PROD 缺 $key(项目的 $HOOKS/project.env.template 里有):先 ./scripts/prod/init.sh --add-missing"
+  done
+fi
 # 自家镜像带项目名:同一台服务器上的多个项目各载各的,不会互相覆盖同名镜像。
 # :latest 只是本机构建时的名字,导出前换成按镜像 ID 起的 tag。
-IMAGES=("$NAME-app:latest" "$NAME-migrate:latest" "$NAME-web:latest")
-for repo in postgres nginx pgsty/minio nats; do
-  ref="$(sed -n "s#^ *image: *\($repo:[^ ]*\).*#\1#p" "$COMPOSE_PROD" | sort -u)"
-  [ "$(wc -w <<<"$ref")" -eq 1 ] || die "$COMPOSE_PROD 里 $repo 的镜像应当正好是一个固定版本,现在是:${ref:-没有}"
-  IMAGES+=("$ref")
+IMAGES=()
+for i in "${!SERVICES[@]}"; do
+  if [ "${KINDS[$i]}" = build ]; then IMAGES+=("$NAME-${SERVICES[$i]}:latest"); else IMAGES+=("${REFS[$i]}"); fi
 done
 
 IMG_DIR="$OUT_DIR/images"
@@ -125,40 +181,56 @@ ensure_image() {
 echo "═══ 打包 $NAME(模式:$MODE,源:$([ -n "$CN" ] && echo 国内 || echo 官方))═══"
 
 # ── 基础镜像 + 第三方镜像 ──────────────────────────────
+# Dockerfile 里要从外面来的镜像:跳过 FROM 的 --platform 之类的参数、内置的空镜像 scratch、前面阶段的名字、带变量的
+from_images() { # $1=Dockerfile
+  awk '{ sub(/\r$/, "") } toupper($1) == "FROM" {
+    i = 2; while ($i ~ /^--/) i++
+    if ($i != "scratch" && !($i in stage) && $i !~ /\$/) print $i
+    if (toupper($(i + 1)) == "AS") stage[$(i + 2)] = 1
+  }' "$1" | sort -u
+}
+
 echo "▶ 准备基础镜像"
-for df in baserust/Dockerfile basereact/Dockerfile; do
-  for ref in $(sed -n 's/^FROM[[:space:]]\{1,\}\([^[:space:]]*\).*/\1/p' "$df" | sort -u); do
-    [ "$ref" = scratch ] && continue   # 内置的空镜像,不用拉
-    ensure_image "$ref"
-  done
+BUILD_DFS=()     # 这次要构建的服务用到的 Dockerfile
+NEED_GIT_DEPS=   # 有没有要在 baserust 里构建的
+for svc in "${TARGETS[@]}"; do
+  i="$(index_of "$svc")"
+  [ "${KINDS[$i]}" = build ] || continue
+  BUILD_DFS+=("${DOCKERFILES[$i]}")
+  if [ "${CONTEXTS[$i]}" = baserust ]; then NEED_GIT_DEPS=1; fi
+done
+for df in $(printf '%s\n' ${BUILD_DFS[@]+"${BUILD_DFS[@]}"} | sort -u); do
+  for ref in $(from_images "$df"); do ensure_image "$ref"; done
 done
 
 # ── git 依赖的本地源码 ─────────────────────────────────
 # baserust 依赖的 idm / content 在 Cargo.toml 里按 GitHub tag 引用;构建时改用本地子模块
 # (git archive 出当前提交的干净源码,不带 target/ 和未提交的改动),不用连 GitHub。
 # 先核对:子模块的提交号必须等于 baserust/Cargo.lock 里记的,否则构建出来的不是锁定的版本(CI 也跑这个检查)。
-bash scripts/check-git-deps.sh >/dev/null || die "子模块和 baserust/Cargo.lock 对不上(见上)"
+# 只在这次要构建 baserust 里的镜像时做。
 GIT_DEP_ARGS=()
-for dep in idm:rust-idm content:rust-content; do
-  crate="${dep%%:*}"; sub="${dep#*:}"
-  mkdir -p "$STAGE/src-$crate"
-  git -C "$sub" archive --format=tar HEAD | tar -x -C "$STAGE/src-$crate"
-  GIT_DEP_ARGS+=(--build-context "$crate-src=$STAGE/src-$crate")
-done
+if [ -n "$NEED_GIT_DEPS" ]; then
+  bash scripts/check-git-deps.sh >/dev/null || die "子模块和 baserust/Cargo.lock 对不上(见上)"
+  for dep in idm:rust-idm content:rust-content; do
+    crate="${dep%%:*}"; sub="${dep#*:}"
+    mkdir -p "$STAGE/src-$crate"
+    git -C "$sub" archive --format=tar HEAD | tar -x -C "$STAGE/src-$crate"
+    GIT_DEP_ARGS+=(--build-context "$crate-src=$STAGE/src-$crate")
+  done
+fi
 
 # ── 构建 / 拉取 ────────────────────────────────────────
 for svc in "${TARGETS[@]}"; do
   i="$(index_of "$svc")"
   img="${IMAGES[$i]}"
-  src="${SOURCES[$i]}"
-  if [ "$src" = pull ]; then
+  if [ "${KINDS[$i]}" = pull ]; then
     ensure_image "$img"
     continue
   fi
-  IFS=: read -r _ ctx target <<< "$src"
-  echo "▶ 构建 $svc → $img($ctx,target $target;Rust 首次编译要十几分钟)"
+  ctx="${CONTEXTS[$i]}"; target="${BUILD_TARGETS[$i]}"
+  echo "▶ 构建 $svc → $img($ctx${target:+,target $target};Rust 首次编译要十几分钟)"
   extra=()
-  [ "$ctx" = baserust ] && extra=("${GIT_DEP_ARGS[@]}")
+  if [ "$ctx" = baserust ]; then extra=(${GIT_DEP_ARGS[@]+"${GIT_DEP_ARGS[@]}"}); fi
   # 前端错误上报带的版本号 = 前端仓库的提交号(有未提交的改动加 -dirty)
   if [ "$ctx" = basereact ]; then
     release="$(git -C basereact rev-parse --short HEAD)"
@@ -166,8 +238,8 @@ for svc in "${TARGETS[@]}"; do
     extra=(--build-arg "APP_RELEASE=$release")
   fi
   # --provenance=false:默认附带的构建来源信息里有时间戳,内容一样的镜像每次构建 ID 都不同,「没变化就不导出」就失效了。
-  build=(docker build --platform linux/amd64 --provenance=false ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} ${extra[@]+"${extra[@]}"})
-  DOCKER_BUILDKIT=1 "${build[@]}" --target "$target" -t "$img" "$ctx"
+  build=(docker build --platform linux/amd64 --provenance=false -f "${DOCKERFILES[$i]}" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} ${extra[@]+"${extra[@]}"})
+  DOCKER_BUILDKIT=1 "${build[@]}" ${target:+--target "$target"} -t "$img" "$ctx"
   # sourcemap 和镜像出自同一次构建(参数相同,命中缓存,只是把文件导出来);按前端版本号归档,错误日志里的 release 就是它。
   if [ "$svc" = web ]; then
     maps="$OUT_DIR/sourcemaps/$release"
@@ -192,7 +264,7 @@ for svc in "${TARGETS[@]}"; do
   file="$(echo "${img%%:*}" | tr '/' '_')"
   base="$IMG_DIR/$file"
   id="$(docker image inspect -f '{{.Id}}' "$img")"
-  if [ "${SOURCES[$i]}" != pull ]; then
+  if [ "${KINDS[$i]}" = build ]; then
     hex="${id#sha256:}"
     img="${img%%:*}:${hex:0:12}"
     docker tag "$id" "$img"
@@ -209,7 +281,7 @@ for svc in "${TARGETS[@]}"; do
   mv -f "$base.tar.gz.tmp" "$base.tar.gz"
   # 被这一版顶替的自家镜像 tag:包做完就删,不然本机每打一次包就多留一份镜像
   old="$(cut -d' ' -f1 "$base.id" 2>/dev/null || true)"
-  if [ "${SOURCES[$i]}" != pull ] && [[ "$old" = *:* ]] && [ "$old" != "$img" ]; then REPLACED+=("$old"); fi
+  if [ "${KINDS[$i]}" = build ] && [[ "$old" = *:* ]] && [ "$old" != "$img" ]; then REPLACED+=("$old"); fi
   rm -f "$base.id"
   EXPORTED+=("$base.tar.gz")
   EXPORTED_IDS+=("$img $id")
@@ -219,7 +291,7 @@ for i in "${!SERVICES[@]}"; do
   case " ${TARGETS[*]} " in *" ${SERVICES[$i]} "*) continue ;; esac
   last="$(cut -d' ' -f1 "$(id_file "${IMAGES[$i]}")" 2>/dev/null || true)"
   [[ "$last" = *:* ]] || die "没有 ${SERVICES[$i]} 的导出记录,不知道服务器上是哪一版:先完整打一次包(./scripts/prod/build.sh)"
-  [ "${SOURCES[$i]}" != pull ] || [ "$last" = "${IMAGES[$i]}" ] || die "${SERVICES[$i]} 的版本变了(${IMAGES[$i]}),上次导出的是 $last:把它一起带上,或者完整打一次包"
+  [ "${KINDS[$i]}" = build ] || [ "$last" = "${IMAGES[$i]}" ] || die "${SERVICES[$i]} 的版本变了(${IMAGES[$i]}),上次导出的是 $last:把它一起带上,或者完整打一次包"
   IMAGES[i]="$last"
 done
 
@@ -228,14 +300,20 @@ PKG_NAME="$NAME-deploy_$(date +%Y%m%d_%H%M%S)"
 PKG="$STAGE/$PKG_NAME"
 mkdir -p "$PKG/keys" "$PKG/scripts"
 echo "▶ 收集部署文件"
-# compose 里自家镜像的 tag 占位换成这一版的 tag(写成字面量,不放 .env,原因见 docker-compose.prod.yml 的文件头)
-tag_of() { echo "${IMAGES[$(index_of "$1")]##*:}"; }
-for f in "$COMPOSE_PROD" "$COMPOSE_WEB"; do
-  sed -e "s/\${APP_IMAGE_TAG:-latest}/$(tag_of app)/" -e "s/\${MIGRATE_IMAGE_TAG:-latest}/$(tag_of migrate)/" \
-      -e "s/\${WEB_IMAGE_TAG:-latest}/$(tag_of web)/" "$f" > "$PKG/$(basename "$f")"
+# compose 里自家镜像的 tag 占位换成这一版的 tag(写成字面量,不放 .env,原因见 docker-compose.prod.yml 的文件头)。
+# 项目钩子的 compose.project.yml 也一样,项目镜像的占位按服务名(见 tag_var)。
+TAG_SEDS=()
+for i in "${!SERVICES[@]}"; do
+  [ "${KINDS[$i]}" = build ] || continue
+  TAG_SEDS+=(-e "s/\${$(tag_var "${SERVICES[$i]}"):-latest}/${IMAGES[$i]##*:}/")
+done
+PKG_COMPOSE=("$COMPOSE_PROD" "$COMPOSE_WEB")
+[ ! -f "$COMPOSE_PROJECT" ] || PKG_COMPOSE+=("$COMPOSE_PROJECT")
+for f in "${PKG_COMPOSE[@]}"; do
+  sed "${TAG_SEDS[@]}" "$f" > "$PKG/$(basename "$f")"
 done
 # 注释以外还有 _IMAGE_TAG 或 :latest,就是 compose 里的写法变了、上面没换到
-if grep -vhE '^ *#' "$PKG/docker-compose.prod.yml" "$PKG/compose.web.yml" | grep -E '_IMAGE_TAG|:latest'; then die "compose 里有没换成固定版本的镜像(见上)"; fi
+if (cd "$PKG" && grep -vhE '^ *#' "${PKG_COMPOSE[@]##*/}") | grep -E '_IMAGE_TAG|:latest'; then die "compose 里有没换成固定版本的镜像(见上)"; fi
 cp deploy/nginx.conf "$PKG/nginx.conf"
 cp "$ENV_PROD" "$PKG/.env"
 cp "$SECRETS/keys/prod-ed25519.pem" "$SECRETS/keys/prod-ed25519.pub.pem" "$PKG/keys/"
