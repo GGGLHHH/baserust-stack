@@ -28,6 +28,8 @@ echo "═══ db-ensure-roles.test.sh"
 TEST_PG_CONTAINER="$pg" bash scripts/tests/db-ensure-roles.test.sh
 echo "═══ init.test.sh"
 bash scripts/tests/init.test.sh
+echo "═══ project-hooks.test.sh"
+bash scripts/tests/project-hooks.test.sh
 echo "═══ nginx-gateway.test.sh"
 bash scripts/tests/nginx-gateway.test.sh
 echo "═══ new-project.test.sh"
