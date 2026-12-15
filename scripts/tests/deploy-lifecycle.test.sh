@@ -14,7 +14,8 @@
 #   4. 备份:在线、没变的文件和上一份共用、按份数清理、失败不留半成品也不动旧备份
 #   5. 恢复:库、文件回到备份那一刻,JetStream 清空、最近 7 天的事件重发;损坏的备份被拒、现有数据不动
 #   6. 缺镜像的包在动手之前被拒;起不来的版本部署失败并能退回
-#   7. 旧服务器导出 → 导入(migrate-export.sh / migrate-import.sh)
+#   7. 项目钩子:compose.project.yml 加的服务和镜像、project.env.template 的密钥随部署起来;回滚到没有它的版本时服务撤掉
+#   8. 旧服务器导出 → 导入(migrate-export.sh / migrate-import.sh),项目服务一起停、一起起
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -132,7 +133,10 @@ EOF
 
 # ── 部署包(目录结构同 build.sh 打出来的)──────────────
 export ENV_PROD="$WORK/.env.prod" PROD_SECRETS="$WORK/secrets"
-make_pkg() { # $1=版本号 $2=镜像 tag
+HOOKS="$WORK/hooks"   # 项目钩子(第 7 步之前是空的:前面几步是没有钩子的底座)
+mkdir -p "$HOOKS"
+export PROJECT_HOOKS_DIR="$HOOKS"
+make_pkg() { # $1=版本号 $2=镜像 tag $3=项目镜像的 tag(给了就带上项目钩子的 compose.project.yml)
   local p="$WORK/pkg-$1" f
   rm -rf "$p"
   mkdir -p "$p/keys" "$p/scripts"
@@ -146,6 +150,7 @@ make_pkg() { # $1=版本号 $2=镜像 tag
   cp -R "$STACK/baserust/scripts/initdb" "$p/scripts/initdb"
   cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$p/"
   printf 'package: %s\nstack: %s\n' "$1" "$1" >"$p/VERSION"
+  if [ -n "${3:-}" ]; then sed "s/\${TRANSCODER_IMAGE_TAG:-latest}/$3/" "$HOOKS/compose.project.yml" >"$p/compose.project.yml"; fi
 }
 deploy() { run "$1" env DEPLOY_DIR="$D" bash "$WORK/pkg-$2/deploy.sh"; }
 
@@ -157,6 +162,8 @@ mc() { "${COMPOSE[@]}" exec -T minio sh -c 'mc alias set l http://127.0.0.1:9000
 put() { mc "printf %s '$2' | mc pipe -q l/content/$1 >/dev/null"; }
 get() { mc "mc cat l/content/$1" 2>/dev/null || echo missing; }
 cid() { "${COMPOSE[@]}" ps -q "$1"; }
+# 项目钩子的服务:上面的 COMPOSE 不带 compose.project.yml,按标签找。输出容器状态,没有容器就是空的
+svc_state() { docker ps -a --filter "label=com.docker.compose.project=$N" --filter "label=com.docker.compose.service=$1" --format '{{.State}}'; }
 backups() { find "$BK" -mindepth 1 -maxdepth 1 -name '[0-9]*' -printf '%f\n' 2>/dev/null | { grep -E -e "$1" || true; } | sort; }
 BEFORE='-before-deploy$'; DAILY='^[0-9]+-[0-9]+$'
 last_backup() { backups "$1" | tail -n 1; }
@@ -297,16 +304,50 @@ run 0 "${COMPOSE[@]}" run --rm --no-deps -T migrate revert app
 run 0 bash "$D/rollback.sh"
 check "退回上一个好的版本" "v1 v1" "$(running)"
 
-echo "▶ 7. 换服务器:导出 → 导入"
+echo "▶ 7. 项目钩子:自己的服务、镜像、密钥"
+echo 'MEDIA_KEY_SECRET={{random_hex:64}}' >"$HOOKS/project.env.template"
+cat >"$HOOKS/compose.project.yml" <<'EOF'
+services:
+  transcoder:
+    image: ${COMPOSE_PROJECT_NAME:-baserust}-transcoder:${TRANSCODER_IMAGE_TAG:-latest}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      MEDIA_KEY_SECRET: ${MEDIA_KEY_SECRET:?}
+    depends_on:
+      pg: { condition: service_healthy }
+EOF
+(cd "$STACK" && bash scripts/prod/init.sh --add-missing >"$WORK/out")
+check "init.sh --add-missing 补上项目的密钥" yes "$(out_has '补上了 1 项:MEDIA_KEY_SECRET')"
+docker build -q -t "$N-transcoder:t4" - >/dev/null <<EOF
+FROM $NGINX
+EOF
+make_pkg v4 t1 t4
+deploy 0 v4
+check "项目服务起来了" running "$(svc_state transcoder)"
+check "项目的密钥传进去了" "$(sed -n 's/^MEDIA_KEY_SECRET=//p' "$ENV_PROD")" \
+  "$(docker exec "$(docker ps -q --filter "label=com.docker.compose.project=$N" --filter label=com.docker.compose.service=transcoder)" printenv MEDIA_KEY_SECRET)"
+check "部署目录、版本目录里都有 compose.project.yml" "yes yes" "$(exists "$D/compose.project.yml") $(exists "$D/releases/v4/compose.project.yml")"
+check "打印的 compose 命令带上它" yes "$(out_has 'compose.web.yml -f compose.project.yml ps')"
+check "底座的服务照常" "v1 v1" "$(running)"
+run 0 bash "$D/rollback.sh"
+check "退回没有它的版本(v1c):项目服务撤掉了" "v1c " "$(cat "$D/releases/.current") $(svc_state transcoder)"
+check "退回没有它的版本:部署目录里的 compose.project.yml 删掉了" no "$(exists "$D/compose.project.yml")"
+check "退回之后底座的服务照常" "v1 v1" "$(running)"
+run 0 bash "$D/rollback.sh" v4
+check "指名回到 v4:项目服务回来了" running "$(svc_state transcoder)"
+
+echo "▶ 8. 换服务器:导出 → 导入"
 cp "$STACK"/scripts/prod/migrate-*.sh "$WORK/"
 run 0 env MIGRATE_OUT="$WORK/migrate" bash "$WORK/migrate-export.sh" "$D"
-check "导出后服务保持停止" "" "$(cid app)"
+check "导出后服务保持停止(项目服务也停)" " exited" "$(cid app) $(svc_state transcoder)"
 mv "$WORK/migrate/$N-data.tar" "$WORK/"
 run 0 "${COMPOSE[@]}" up -d --wait --wait-timeout 180
 sql "truncate app.widgets" >/dev/null
 mc 'mc rm -q l/content/keep.txt >/dev/null'
 run 0 bash "$WORK/migrate-import.sh" "$D"
 check "导入后数据回来了" "2 hello v1 v1" "$(sql 'select count(*) from app.widgets') $(get keep.txt) $(running)"
+check "导入后项目服务也起来了" running "$(svc_state transcoder)"
 
 echo
 if [ "$fails" -gt 0 ]; then echo "❌ $fails 项不通过"; exit 1; fi
