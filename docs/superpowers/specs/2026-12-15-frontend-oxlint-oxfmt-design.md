@@ -65,6 +65,12 @@
 - **cadenza 的提交前钩子改成跑 `scripts/fix-staged.mjs`**:nano-staged 会并行跑同一组里的命令(两个工具同时改一个文件),
   还把文件名全拼进一条命令,Windows 上几百个文件就超长。脚本先 lint 再格式化,分批跑。
 
+- **2026-12-16 把共用的规则抽成了 npm 包 `@gedatou/cadenza-oxc`**(cadenza #38,源码 `packages/oxc`,和 cadenza 同一个版本号)。
+  入口:`oxlint`(所有前端)、`oxlint-app`(再加 TanStack、`@/` 导入、主题颜色)、`oxfmt`、`tsconfig`。ESLint 插件由包自带。
+  - 只搬家:抽之前和之后生效的规则逐条对过,cadenza 615 条没有差别,basereact 621 条里只有一条的提示语从中文变成英文。
+  - 包不构建,源文件直接发布:格式检查和提交前钩子在构建之前就要读配置。
+  - `ignorePatterns` 留在各项目里:Oxlint 不从 `extends` 继承它。`oxlint`、`oxlint-tsgolint`、`oxfmt` 是确切版本的 peer,要一起升。
+
 实测发现、没有顺手改的:登录页「忘记密码」是 `href='#'` 的占位链接,点了没有反应。
 
 ## 容易出事的地方

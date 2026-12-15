@@ -184,13 +184,17 @@ app / content / search 各拆成三个账号:`<schema>_owner`(跑迁移、拥有
 底座前端的这次改动分成两个提交:「格式化」(只有排版)和「整改」。在项目的 `basereact/` 里:
 
 1. 先照常同步到「格式化」**之前**的那个底座提交,解决冲突、提交。
-2. 用底座的 `oxfmt.config.ts` 和同一个版本的 oxfmt 把自己的代码格式化一次,单独提交:`pnpm dlx oxfmt@<版本>`
-   (版本看底座 `package.json`;要能解析到 `tailwindcss`,在装好依赖的目录里跑)。
+2. 用「格式化」提交**里面**的 `oxfmt.config.ts`(`git show <格式化提交>:oxfmt.config.ts`)和同一个版本的 oxfmt 把自己的代码
+   格式化一次,单独提交:`pnpm dlx oxfmt@<版本>`(版本看那个提交的 `package.json`;要能解析到 `tailwindcss`,在装好依赖的
+   目录里跑)。别拿底座最新的那份:它引用 `@gedatou/cadenza-oxc`,这时项目里还没装。
 3. `git merge -s ours <格式化提交>`:只记录「已经合过」,内容不变 —— 第 2 步已经得到同样的排版。
 4. `git merge <整改提交>`,解决剩下的冲突,`pnpm install`。
 5. 项目自己的页面按新规则整改:`pnpm fix`,再看 `pnpm lint` 和 `pnpm tsc`。自动修复偶尔会改坏类型,所以 `tsc` 一定要跑。
 
 做完以后 `./scripts/sync-base.sh` 照常用。
+
+再往后的提交把规则抽成了 npm 包 `@gedatou/cadenza-oxc`(源码在 cadenza 的 `packages/oxc`)。`oxlint.config.ts`、`oxfmt.config.ts`、
+`tsconfig.json` 若有冲突,取底座的,再把项目自己加的规则和忽略目录补回去;`package.json` 里那 6 个 ESLint 插件可以删掉。
 
 ## 本机开发
 
