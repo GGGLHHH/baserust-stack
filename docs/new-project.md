@@ -124,7 +124,7 @@ gh auth status                                  # 需要 GitHub CLI 已登录
 
 ### 2. 项目自己的角色和权限:要有作用域
 
-- `RoleName` 新加的角色要在 `RoleName::scope()` 里归类:平台角色(管全站,如 superadmin)或租户角色(在某个组织里生效)。
+- `RoleName` 新加的角色要在 `RoleName::scope()` 里归类:平台角色(管全站,如 owner / superadmin)或租户角色(在某个组织里生效)。
 - `Perm` 新加的权限同样要在 `Perm::scope()` 里归类(穷尽 match,漏了编译不过);`perm_scopes_cover_all_variants` 测试兜底。
   平台角色**不会**自动拿到租户级权限。
 - `seed.toml` 里账号的租户角色写在 `tenants = [{ slug = "default", roles = [...] }]`,平台角色写 `roles`。

@@ -7,7 +7,7 @@
 
 | # | 在哪 | 命令 | 做什么 |
 |---|---|---|---|
-| 1 | 本机,只做一次 | `./scripts/prod/init.sh --name <项目名> --port <端口>` | 生成 `.env.prod`(全部随机密码)、JWT 密钥对、首个超管账号(密码只打印这一次) |
+| 1 | 本机,只做一次 | `./scripts/prod/init.sh --name <项目名> --port <端口>` | 生成 `.env.prod`(全部随机密码)、JWT 密钥对、首个系统所有者账号(密码只打印这一次) |
 | 2 | 本机,每次发版 | `./scripts/prod/build.sh`(首次部署用 `--all`) | 构建镜像、导出有变化的镜像、生成部署包,要上传的东西都在 `prod/update/` |
 | 3 | 服务器 | 把 `prod/update/` 整个传到一个**新的空目录**,进去用 root 执行 `bash <项目名>-deploy_<时间>.run` | 载入镜像 → 升级时先备份数据库 → 装配置到 `/opt/<项目名>/prod` → 补齐数据库 role → 启动、等健康检查、经网关请求一遍 → 装每日备份 |
 
@@ -285,6 +285,34 @@ DELETE FROM app.permissions WHERE key IN ('ops:read', 'audit:read', 'platform:ro
 ```
 
 (被任命为平台管理员的账号在旧版本里没有任何权限;idm 里的 platform_admin 角色行留着不影响旧版本。)
+
+### 升级到「系统所有者」(2026-12-17)
+
+平台角色在 superadmin 上面加了一层 **owner(系统所有者,最多一个)**:系统监控(`ops:read`)从超管收回,归所有者独占;
+任免超管(`platform:superadmins`)也只有所有者能做。超管从此可以有多个、由所有者在后台「账号」页任免,其余能力(登录日志、
+任命平台管理员)不变;超管之间不能互相改密码 / 降权 / 删号。迁移 `app/0009` 删掉 superadmin → `ops:read` 的映射,
+owner 的默认权限启动时自动补上。
+
+**seed 和超管**:超管只在**全新部署**(库里既没有所有者也没有超管)时由 seed 建出;之后 seed 一律不再授超管 ——
+已有账号不补授,声明的超管账号在库里不存在(改过名、被删、已注销)也不新建,只在日志里警告。所以所有者撤掉、删掉的超管,
+重启后不会被 seed 加回来;新超管请用所有者账号在后台任命。
+
+**不改 seed 也能起来**:没有所有者只在日志里警告一次,超管照常可用,只是看不到系统监控、也没人能任免超管。要设所有者:
+
+1. 先核对 `prod-secrets/seed.prod.toml` 里超管那条的 `username` 和库里的真名一致(超管可能在个人页改过用户名):
+   `SELECT u.username FROM idm.user_roles ur JOIN idm.roles r ON r.id = ur.role_id AND r.name = 'superadmin' JOIN idm.users u ON u.id = ur.user_id AND u.deleted_at IS NULL;`
+   (psql 的进法见上一节)。对不上就把 seed 里这条的 `username` 改成库里的名字,`password` 填它**当前**的密码
+   (seed 给已存在的账号补授 owner 时会拿这个密码核对,对不上就跳过并警告)。不改的话,这条声明会被跳过。
+2. 给这个账号加上所有者:`platform_roles = ["superadmin", "owner"]`(一个账号可以同时是两者);或者另写一条新账号,
+   `platform_roles = ["owner"]`(新账号只写 owner:带着 superadmin 的条目如果账号在库里不存在,会被当成过时声明整条跳过)。只能有一个所有者:seed 声明给多个账号、或库里已有别的所有者,启动即报错。
+3. 重新打包部署。之后要加超管,用所有者账号在后台「账号」页任命,不用再改 seed。
+
+**回滚到上一版**:先停 app / idm,用这一版的 migrate 镜像 `revert app` 掉 0009,再 `rollback.sh`。回退脚本会把 `ops:read`
+还给超管,并删掉旧版不认识的 `platform:superadmins`(否则旧版启动即报「role_permissions 含未知权限串」)和 owner 的全部权限映射
+(旧版按角色名原样载入映射,不删的话所有者账号在旧版里照样有全部平台权限,成了旧版看不见的第二个超管)。
+idm 里的 owner 授予留着:没有映射就没有权限;要连后台列表里的角色标签一起清掉:
+`DELETE FROM idm.user_roles ur USING idm.roles r WHERE ur.role_id = r.id AND r.name = 'owner';`,再跑一次 `rebuild_search`(见上一节)。
+旧版要求超管**只有一个**:回滚前若任命过多个,先按上一节的 SQL 只留一个。
 
 服务器上手动操作 compose:
 

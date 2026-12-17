@@ -31,7 +31,7 @@ baserust  ──git rev───▶ rust-content       (Cargo.toml: content = { 
 docker compose up -d --build      # 首次要编译 Rust release 镜像，约 10–20 分钟
 ```
 
-起来后浏览器打开 <http://localhost>（端口见 `NGINX_PORT`），开发默认账号见 `baserust/seed.toml`（如 `superadmin` / `pwd`，仅开发用）。
+起来后浏览器打开 <http://localhost>（端口见 `NGINX_PORT`），开发默认账号见 `baserust/seed.toml`（如系统所有者 `owner` / `pwd`、超管 `superadmin` / `pwd`，仅开发用）。
 
 | 入口 | 地址（默认端口） |
 |---|---|

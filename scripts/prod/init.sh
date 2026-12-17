@@ -183,11 +183,11 @@ chmod 600 "$ENV_OUT"
 echo "▶ 生成 JWT 密钥对 $SECRETS/keys/"
 gen_jwt_keys
 
-echo "▶ 生成超管账号 $SECRETS/seed.prod.toml"
+echo "▶ 生成系统所有者账号 $SECRETS/seed.prod.toml"
 ADMIN_PW="$(rand 12)"
 EMAIL_DOMAIN="${DOMAIN:-example.com}"
 sed -e "s|CHANGE_ME_strong_random_password|$ADMIN_PW|" \
-    -e "s|superadmin@your-domain.example|superadmin@$EMAIL_DOMAIN|" \
+    -e "s|owner@your-domain.example|owner@$EMAIL_DOMAIN|" \
     "$SEED_TEMPLATE" > "$SECRETS/seed.prod.toml"
 grep -q "$ADMIN_PW" "$SECRETS/seed.prod.toml" || die "seed 模板格式变了,没替换到密码"
 chmod 600 "$SECRETS/seed.prod.toml"
@@ -198,6 +198,6 @@ echo "  项目名 $NAME,服务器目录 /opt/$NAME/prod,nginx 监听 $BIND:$PORT
 if [ "$BIND" = 0.0.0.0 ]; then
   echo "  nginx 直接对外:TRUSTED_PROXY_HOPS 已设成 1。前面其实还有代理的话改回 2,并用云安全组挡住公网直连这个端口"
 fi
-echo "  超管账号:superadmin / $ADMIN_PW   ← 只显示这一次,记下来;首次登录后在后台改掉"
+echo "  系统所有者账号:owner / $ADMIN_PW   ← 只显示这一次,记下来;首次登录后在个人页改掉(超管在后台「账号」页任命)"
 echo "  ⚠️ 备份 .env.prod 和 prod-secrets/:包里的密码和密钥都从这里来,丢了只能全部换一遍"
 echo "  下一步:./scripts/prod/build.sh --all"
