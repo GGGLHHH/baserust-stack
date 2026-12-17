@@ -103,7 +103,8 @@ for repo in postgres nginx pgsty/minio nats; do
   ref="$(sed -n "s#^ *image: *\($repo:[^ ]*\).*#\1#p" baserust/docker-compose.prod.yml | head -n 1)"
   echo "$ref sha256:0" >"$PROD_OUT/images/$(echo "$repo" | tr '/' '_').id"
 done
-build() { bash scripts/prod/build.sh "$@" >"$WORK/out.txt" 2>&1; }
+# GitHub Actions 的机器在海外,国内镜像站拉不动:在那里走官方源;本机照默认(国内源)。
+build() { BUILD_MIRROR="${BUILD_MIRROR:-${GITHUB_ACTIONS:+official}}" bash scripts/prod/build.sh "$@" >"$WORK/out.txt" 2>&1; }
 build_ok() { build "$@" || { echo "  FAIL build.sh $*:"; sed 's/^/    | /' "$WORK/out.txt"; exit 1; }; }
 unpack() { # 把 $PROD_OUT 里的 .run 解到 $WORK/pkg,输出包目录
   local run
