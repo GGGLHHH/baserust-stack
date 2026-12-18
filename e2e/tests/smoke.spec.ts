@@ -6,7 +6,9 @@ import { expect, test } from '@playwright/test'
 // 账号是 baserust/seed.toml 里的开发账号(内存模式启动时自动建好)。
 
 const ADMIN = { identifier: 'admin', password: 'pwd' }
+const USER = { identifier: 'user', password: 'pwd' }
 const ME = '/api/v1/frontend/auth/me'
+const ADMIN_ME = '/api/v1/admin/auth/me'
 
 // 提交按钮在页面脚本接管(水合)之前是禁用的,click 会自动等到它可点 —— 不用自己判断水合完没完。
 async function submitLogin(page: Page, credentials: { identifier: string, password: string }) {
@@ -41,10 +43,12 @@ test('后台:登录后进首页,能打开 widgets 页,浏览器带上了会话 c
   await submitLogin(page, ADMIN)
   await expect(page).toHaveURL(/\/admin\/home$/)
 
-  // httponly cookie 已经在浏览器里:同一个上下文直接调接口就是已登录。
-  const me = await page.request.get(ME)
+  // httponly cookie 已经在浏览器里:同一个上下文直接调后台接口就是已登录。
+  const me = await page.request.get(ADMIN_ME)
   expect(me.status()).toBe(200)
   expect(await me.json()).toMatchObject({ username: 'admin' })
+  // 后台会话是后台的:公开站那一边仍是未登录。
+  expect((await page.request.get(ME)).status()).toBe(401)
 
   await page.goto('/admin/widgets')
   await expect(page).toHaveURL(/\/admin\/widgets/)
@@ -63,4 +67,21 @@ test('公开站:登录后进首页,账号密码不进地址栏', async ({ page }
   await submitLogin(page, ADMIN)
   await expect(page).toHaveURL(/\/frontend\/home$/)
   expect(visited.filter(url => url.includes('password='))).toEqual([])
+})
+
+test('同一个浏览器里后台、公开站各登各的账号,互不顶掉', async ({ page }) => {
+  await page.goto('/admin/login')
+  await submitLogin(page, ADMIN)
+  await expect(page).toHaveURL(/\/admin\/home$/)
+
+  await page.goto('/frontend/login')
+  await submitLogin(page, USER)
+  await expect(page).toHaveURL(/\/frontend\/home$/)
+
+  expect(await (await page.request.get(ME)).json()).toMatchObject({ username: 'user' })
+  expect(await (await page.request.get(ADMIN_ME)).json()).toMatchObject({ username: 'admin' })
+  // 后台页面照常可用(没被公开站的登录顶回登录页),它调的前台接口(我的权限、租户……)用的也是后台会话。
+  await page.goto('/admin/widgets')
+  await expect(page).toHaveURL(/\/admin\/widgets/)
+  await expect(page.getByLabel('Widgets table')).toBeVisible()
 })
