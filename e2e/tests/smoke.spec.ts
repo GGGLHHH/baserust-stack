@@ -85,3 +85,22 @@ test('同一个浏览器里后台、公开站各登各的账号,互不顶掉', a
   await expect(page).toHaveURL(/\/admin\/widgets/)
   await expect(page.getByLabel('Widgets table')).toBeVisible()
 })
+
+test('后台:超管能改别人的资料,刷新后还在', async ({ page }) => {
+  // 账号在 idm 进程、资料在 app 进程:只有分进程部署(just e2e-stack / 线上)才会走「app 问 idm 要账号的平台角色」。
+  // 回归点 —— 这几个接口曾经挂在 /admin/auth 下,分进程时被转给 idm 而 404,编辑页显示成「还没填资料」。
+  await page.goto('/admin/login')
+  await submitLogin(page, { identifier: 'superadmin', password: 'pwd' })
+  await expect(page).toHaveURL(/\/admin\/home$/)
+
+  const users = await page.request.get('/api/v1/admin/auth/users?username=user')
+  const body = (await users.json()) as { items: { id: string, username: string }[] }
+  const target = body.items.find(item => item.username === USER.identifier)
+  const name = `Smoke ${Date.now()}`
+  await page.goto(`/admin/users/${target?.id}/edit`)
+  await page.getByLabel('Display name').fill(name)
+  await page.locator('form', { has: page.getByLabel('Display name') }).getByRole('button', { name: 'Save' }).click()
+  await expect(page.locator('[data-sonner-toast][data-type="success"]')).toBeVisible()
+  await page.reload()
+  await expect(page.getByLabel('Display name')).toHaveValue(name)
+})
