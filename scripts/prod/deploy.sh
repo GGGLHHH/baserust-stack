@@ -121,6 +121,11 @@ if [ "${bind:-0.0.0.0}" = 0.0.0.0 ] && [ "${hops:-1}" -ge 2 ]; then
   echo "       外层代理 / LB 在另一台机器           NGINX_BIND=<这台服务器的内网地址>"
   echo "       nginx 直接对外,前面没有代理          TRUSTED_PROXY_HOPS=1"
 fi
+# 运维(1Panel 面板设置)的主密钥。老的 .env.prod 没有;不拦部署(用不到运维的照常跑),只是后台存不了面板密钥。
+if [ -z "$(env_of OPS_SECRET_KEY)" ]; then
+  echo "  ⚠️ .env 没有 OPS_SECRET_KEY:后台「运维 → 面板设置」存不了面板 API 密钥(显示「未启用」)。"
+  echo "     要用 1Panel 批量建站:本机执行 ./scripts/prod/init.sh --add-missing 补上,重新打包部署"
+fi
 
 step "起数据库,账号对齐到 .env"
 start_pg

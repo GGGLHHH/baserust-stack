@@ -21,6 +21,9 @@ init --name shop --port 8080
 check "默认只绑回环,信任两层代理" "127.0.0.1 2 8080" "$(val NGINX_BIND) $(val TRUSTED_PROXY_HOPS) $(val NGINX_PORT)"
 check "默认开限流" true "$(val RATE_LIMIT_ENABLED)"
 check "没有剩下的 CHANGE-ME" 0 "$(grep -cE '^[A-Z0-9_]+=.*CHANGE-ME' "$ENV_PROD" || true)"
+check "没有剩下的随机值占位" 0 "$(grep -cE '^[A-Z0-9_]+=.*\{\{' "$ENV_PROD" || true)"
+# 运维(1Panel 面板设置)的主密钥:后端要 32 字节的标准 base64,格式不对就起不来
+check "运维主密钥是 32 字节的 base64" 32 "$(val OPS_SECRET_KEY | openssl base64 -d -A | wc -c | tr -d ' ')"
 if init --name shop; then rc=0; else rc=$?; fi
 check "已有配置时拒绝覆盖" 1 "$rc"
 init --name shop --bind 0.0.0.0 --force
@@ -29,13 +32,15 @@ check "直接对外:只信任自己这一层 nginx" "0.0.0.0 1" "$(val NGINX_BIN
 echo "▶ --add-missing:补出来的值不改变已有部署的行为"
 init --name shop --force
 cp "$ENV_PROD" "$WORK/full"
-grep -vE '^(NGINX_BIND|RATE_LIMIT_|APP_DB_OWNER_PASSWORD)' "$WORK/full" >"$ENV_PROD"
+grep -vE '^(NGINX_BIND|RATE_LIMIT_|APP_DB_OWNER_PASSWORD|OPS_SECRET_KEY)' "$WORK/full" >"$ENV_PROD"
 init --add-missing
 check "绑定地址补成原来的行为(留空 = 所有网卡)" "NGINX_BIND=" "$(grep '^NGINX_BIND' "$ENV_PROD")"
 check "限流补成原来的行为(关)" false "$(val RATE_LIMIT_ENABLED)"
 check "提示人去看" 2 "$(grep -c '看一眼' "$WORK/out")"
 check "新账号的密码是随机的" 48 "$(val APP_DB_OWNER_PASSWORD | tr -d '\n' | wc -c | tr -d ' ')"
 check "已有的值没动" "$(val IDM_DB_PASSWORD "$WORK/full")" "$(val IDM_DB_PASSWORD)"
+check "老配置补上运维主密钥(32 字节的 base64,新生成的)" "32 no" \
+  "$(val OPS_SECRET_KEY | openssl base64 -d -A | wc -c | tr -d ' ') $([ "$(val OPS_SECRET_KEY)" = "$(val OPS_SECRET_KEY "$WORK/full")" ] && echo yes || echo no)"
 init --add-missing
 check "再跑一次没有改动" yes "$(grep -q '没有改动' "$WORK/out" && echo yes || echo no)"
 
