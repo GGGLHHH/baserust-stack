@@ -24,6 +24,16 @@ check "没有剩下的 CHANGE-ME" 0 "$(grep -cE '^[A-Z0-9_]+=.*CHANGE-ME' "$ENV_
 check "没有剩下的随机值占位" 0 "$(grep -cE '^[A-Z0-9_]+=.*\{\{' "$ENV_PROD" || true)"
 # 运维(1Panel 面板设置)的主密钥:后端要 32 字节的标准 base64,格式不对就起不来
 check "运维主密钥是 32 字节的 base64" 32 "$(val OPS_SECRET_KEY | openssl base64 -d -A | wc -c | tr -d ' ')"
+SEED="$PROD_SECRETS/seed.prod.toml"
+# 只看启用的行:模板里注释掉的示例账号本来就写着 CHANGE_ME
+check "seed:启用的账号没有剩下的占位" 0 "$(grep -vE '^[[:space:]]*#' "$SEED" | grep -c 'CHANGE_ME' || true)"
+check "seed:有一条启用的默认超管" 1 "$(grep -cE '^platform_roles *= *\["superadmin"\]' "$SEED")"
+check "seed:有系统所有者" 1 "$(grep -cE '^platform_roles *= *\["owner"\]' "$SEED")"
+super_pw="$(sed -n 's/^.*默认超管账号:[^ ]* \/ \([0-9a-f]*\) .*$/\1/p' "$WORK/out")"
+owner_pw="$(sed -n 's/^.*系统所有者账号:[^ ]* \/ \([0-9a-f]*\) .*$/\1/p' "$WORK/out")"
+check "打印的默认超管密码是 24 位随机串,且写进了 seed" "24 1" "${#super_pw} $(grep -c "\"$super_pw\"" "$SEED")"
+check "打印的系统所有者密码是 24 位随机串,且写进了 seed" "24 1" "${#owner_pw} $(grep -c "\"$owner_pw\"" "$SEED")"
+check "两个账号的密码不一样" no "$([ "$super_pw" = "$owner_pw" ] && echo yes || echo no)"
 if init --name shop; then rc=0; else rc=$?; fi
 check "已有配置时拒绝覆盖" 1 "$rc"
 init --name shop --bind 0.0.0.0 --force
@@ -43,6 +53,23 @@ check "老配置补上运维主密钥(32 字节的 base64,新生成的)" "32 no"
   "$(val OPS_SECRET_KEY | openssl base64 -d -A | wc -c | tr -d ' ') $([ "$(val OPS_SECRET_KEY)" = "$(val OPS_SECRET_KEY "$WORK/full")" ] && echo yes || echo no)"
 init --add-missing
 check "再跑一次没有改动" yes "$(grep -q '没有改动' "$WORK/out" && echo yes || echo no)"
+
+echo "▶ --add-missing:老部署的 seed 没有默认超管 → 补上,随机密码只打印一次"
+SEED="$PROD_SECRETS/seed.prod.toml"
+cp "$SEED" "$WORK/seed-full"
+tr -d '\r' <"$WORK/seed-full" | awk 'BEGIN { RS = ""; ORS = "\n\n" } !/(^|\n)platform_roles *= *\["superadmin"\]/' >"$SEED"
+check "(模拟老部署:seed 里没有超管)" 0 "$(grep -cE '^platform_roles *= *\["superadmin"\]' "$SEED" || true)"
+cp "$ENV_PROD" "$WORK/before-seed"
+init --add-missing
+added_pw="$(sed -n 's/^.*补上了默认超管:[^ ]* \/ \([0-9a-f]*\) .*$/\1/p' "$WORK/out")"
+check "补上了一条启用的默认超管" 1 "$(grep -cE '^platform_roles *= *\["superadmin"\]' "$SEED")"
+check "密码是新的 24 位随机串,写进了 seed" "24 1" "${#added_pw} $(grep -c "\"$added_pw\"" "$SEED")"
+check "提示已部署的服务器要在后台建" yes "$(grep -q '已经部署过的服务器不会自动建它' "$WORK/out" && echo yes || echo no)"
+check "系统所有者那条没动" 1 "$(grep -cE '^platform_roles *= *\["owner"\]' "$SEED")"
+check ".env.prod 没动" same "$(cmp -s "$WORK/before-seed" "$ENV_PROD" && echo same || echo changed)"
+check "启用的账号没有剩下的占位" 0 "$(grep -vE '^[[:space:]]*#' "$SEED" | grep -c 'CHANGE_ME' || true)"
+init --add-missing
+check "再跑一次:seed 不重复补" "1 yes" "$(grep -cE '^platform_roles *= *\["superadmin"\]' "$SEED") $(grep -q '没有改动' "$WORK/out" && echo yes || echo no)"
 
 echo "▶ --rotate:只换点名的那一类"
 cp "$ENV_PROD" "$WORK/before"; jwt="$(key_sum)"
