@@ -33,7 +33,11 @@ bash scripts/tests/project-hooks.test.sh
 echo "═══ nginx-gateway.test.sh"
 bash scripts/tests/nginx-gateway.test.sh
 echo "═══ new-project.test.sh"
-bash scripts/tests/new-project.test.sh
+if [ -f project.env ]; then
+  echo "跳过:测的是用底座起新项目、再同步底座,只在底座里跑(这里有 project.env,是派生项目)"
+else
+  bash scripts/tests/new-project.test.sh
+fi
 
 echo "═══ deploy-lifecycle.test.sh"
 if [ "$(uname -s)" != Linux ]; then
