@@ -6,7 +6,7 @@
 #               ├─ /content/*                              → minio(仅 presign 相对 URL 时用)
 #               ├─ /health                                 → app
 #               └─ /*                                      → web(basereact SSR)
-#   app / idm → pg · nats · minio ;migrate / minio-init 一次性任务
+#   app / idm → pg · nats · redis · minio ;migrate / minio-init 一次性任务
 #
 # 后端整栈直接复用 baserust/docker-compose.yml(不复制、不改它),这里只做两件事:
 #   1. 加 web 服务(basereact 的 Dockerfile)

@@ -42,12 +42,13 @@ check "直接对外:只信任自己这一层 nginx" "0.0.0.0 1" "$(val NGINX_BIN
 echo "▶ --add-missing:补出来的值不改变已有部署的行为"
 init --name shop --force
 cp "$ENV_PROD" "$WORK/full"
-grep -vE '^(NGINX_BIND|RATE_LIMIT_|APP_DB_OWNER_PASSWORD|OPS_SECRET_KEY)' "$WORK/full" >"$ENV_PROD"
+grep -vE '^(NGINX_BIND|RATE_LIMIT_|APP_DB_OWNER_PASSWORD|OPS_SECRET_KEY|REDIS_PASSWORD)' "$WORK/full" >"$ENV_PROD"
 init --add-missing
 check "绑定地址补成原来的行为(留空 = 所有网卡)" "NGINX_BIND=" "$(grep '^NGINX_BIND' "$ENV_PROD")"
 check "限流补成原来的行为(关)" false "$(val RATE_LIMIT_ENABLED)"
 check "提示人去看" 2 "$(grep -c '看一眼' "$WORK/out")"
 check "新账号的密码是随机的" 48 "$(val APP_DB_OWNER_PASSWORD | tr -d '\n' | wc -c | tr -d ' ')"
+check "补上 Redis 密码(随机,只有字母和数字:要拼进连接地址)" yes "$([[ "$(val REDIS_PASSWORD)" =~ ^[A-Za-z0-9]{24,}$ ]] && echo yes || echo no)"
 check "已有的值没动" "$(val IDM_DB_PASSWORD "$WORK/full")" "$(val IDM_DB_PASSWORD)"
 check "老配置补上运维主密钥(32 字节的 base64,新生成的)" "32 no" \
   "$(val OPS_SECRET_KEY | openssl base64 -d -A | wc -c | tr -d ' ') $([ "$(val OPS_SECRET_KEY)" = "$(val OPS_SECRET_KEY "$WORK/full")" ] && echo yes || echo no)"

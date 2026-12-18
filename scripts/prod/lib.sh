@@ -94,7 +94,7 @@ copy_release() {
 install_release() {
   copy_release "$RELEASES/$1" .
   echo "$1" >"$RELEASES/.current"
-  mkdir -p data/postgres data/minio data/nats
+  mkdir -p data/postgres data/minio data/nats data/redis
   # app / idm 容器以 uid 10001 运行:私钥和超管账号文件只给它读,公钥谁都能读。
   chown 10001:10001 keys/prod-ed25519.pem seed.prod.toml
   chmod 644 keys/prod-ed25519.pub.pem nginx.conf
@@ -281,6 +281,15 @@ check_gateway() {
     fi
     echo "  ✓ $path → $code"
   done
+}
+
+# ── Redis ──────────────────────────────────────────────
+# 库换成另一个时间点之后,Redis 里的缓存、计数对不上了:清空,由程序重新取。已发出的短信验证码一起作废(重发就行)。
+# 要在写 Redis 的服务都停掉之后调,否则清空之后又会写进旧数据。
+reset_redis() {
+  "${COMPOSE[@]}" stop redis || die "停 redis 失败"
+  mkdir -p data/redis
+  find data/redis -mindepth 1 -delete
 }
 
 # ── JetStream ──────────────────────────────────────────

@@ -3,7 +3,7 @@
 #   sudo bash scripts/tests/deploy-lifecycle.test.sh        要 root、docker(compose ≥ 2.20)、GNU 的 cp / find(Linux)
 #   LIFECYCLE_DIR=<目录>   工作目录(缺省 mktemp)。在「挂了 docker.sock 的容器」里跑时要指定:宿主机和容器里路径相同的目录
 #
-# compose 文件、nginx 配置、建库脚本、postgres / minio / nats / nginx 都是生产用的那一份;只有自家镜像(app / migrate / web)
+# compose 文件、nginx 配置、建库脚本、postgres / minio / nats / redis / nginx 都是生产用的那一份;只有自家镜像(app / migrate / web)
 # 换成几行的桩 —— 这里测的是部署脚本,不是业务程序,不用等十几分钟的 Rust 编译。
 # 桩的版本号从 /health 和首页能读出来,用来确认「现在跑的是哪一版」。容器、网络、镜像都带 brslc<进程号> 前缀,结束时(含失败)删掉。
 #
@@ -272,6 +272,7 @@ sql "truncate app.widgets; drop table app.broken; insert into app.outbox (publis
 mc 'mc rm -q l/content/keep.txt >/dev/null'
 put late.txt late
 touch "$D/data/nats/marker"
+"${COMPOSE[@]}" exec -T redis redis-cli set stale 1 >/dev/null </dev/null
 cp -a "$good" "$WORK/bad"
 printf 'x' | dd of="$WORK/bad/db.dump" bs=1 seek=2000 conv=notrunc status=none
 app_before="$(cid app)"
@@ -284,6 +285,7 @@ run 0 bash "$D/restore.sh" "$good" --yes
 check "库回到备份那一刻" "2 0" "$(sql "select (select count(*) from app.widgets) || ' ' || (select count(*) from app.broken)")"
 check "文件回到备份那一刻" "hello new missing" "$(get keep.txt) $(get new.txt) $(get late.txt)"
 check "JetStream 清空了" no "$(exists "$D/data/nats/marker")"
+check "Redis 清空了" "" "$("${COMPOSE[@]}" exec -T redis redis-cli get stale </dev/null)"
 check "最近 7 天发布过的事件改回未发布,更早的不动" "2 1" "$(sql "select count(*) filter (where published_at is null) || ' ' || count(*) filter (where published_at is not null) from app.outbox")"
 check "恢复前的旧数据留着" "t yes" "$(sql "select count(*) = 1 from pg_database where datname like '%_before_restore'") $(exists "$D/data/minio.before-restore")"
 check "服务起来了" "v1 v1" "$(running)"

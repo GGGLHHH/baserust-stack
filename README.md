@@ -44,10 +44,10 @@ docker compose up -d --build      # 首次要编译 Rust release 镜像，约 10
 
 组成：
 
-- `compose.yaml` 用 `include` **原样复用** `baserust/docker-compose.yml`（pg / migrate / nats / minio / app / idm / nginx / dbhub），不复制、不改它；只额外加一个 `web` 服务（`basereact/Dockerfile`，TanStack Start SSR）。
+- `compose.yaml` 用 `include` **原样复用** `baserust/docker-compose.yml`（pg / migrate / nats / redis / minio / app / idm / nginx / dbhub），不复制、不改它；只额外加一个 `web` 服务（`basereact/Dockerfile`，TanStack Start SSR）。
 - `deploy/baserust.override.yml` 把 nginx 的配置换成 `deploy/nginx.conf`：和 `baserust/nginx.conf` 完全相同，只有 `location /` 从 404 改成反代到 `web`。前端和 `/api` 同源，httponly cookie 不跨域。文本类响应（API 的 JSON、SSR 的 HTML）在这一层 gzip；前端的静态资源构建时已预压缩成 `.br` / `.gz`，由 `web` 容器直接回。
 - 端口、凭据在 `.env.compose` 里改（派生项目自己的放 `.env.project`，后者优先；同名环境变量可临时覆盖）。后端 `${VAR}` 只从这两份取，不读 `baserust/.env`（那份给本机 `just dev` 用）。
-- 除了 nginx，其余端口只绑 `127.0.0.1`：pg / minio / nats 是默认口令或没有鉴权，dbhub 是拿数据库超级用户连的，不能对局域网敞开。要让别的机器连，设 `DEV_BIND=0.0.0.0`。
+- 除了 nginx，其余端口只绑 `127.0.0.1`：pg / minio / nats / redis 是默认口令或没有鉴权，dbhub 是拿数据库超级用户连的，不能对局域网敞开。要让别的机器连，设 `DEV_BIND=0.0.0.0`。
 
 baserust 改了 `nginx.conf` 之后，跑一下 `bash scripts/check-nginx-drift.sh` 看 `deploy/nginx.conf` 要不要同步。
 
@@ -64,12 +64,12 @@ baserust 改了 `nginx.conf` 之后，跑一下 `bash scripts/check-nginx-drift.
 ### 只起基础容器，后端 / 前端本机跑
 
 ```bash
-just infra                 # = docker compose up -d pg migrate minio minio-init nats dbhub
+just infra                 # = docker compose up -d pg migrate minio minio-init nats redis dbhub
 cd baserust  && just dev   # 后端 :8137（读 baserust/.env，从 .env.example 复制）
 cd basereact && pnpm dev   # 前端 :7621（读 basereact/.env，/api 代理到 :8137）
 ```
 
-`baserust/.env.example` 里的端口（pg 5821、minio 9862、nats 2224）和 compose 的默认端口一致，复制成 `.env` 就能连上。改了 `.env.compose` 里的端口，记得同步改 `baserust/.env`。
+`baserust/.env.example` 里的端口（pg 5821、minio 9862、nats 2224、redis 2225）和 compose 的默认端口一致，复制成 `.env` 就能连上。改了 `.env.compose` 里的端口，记得同步改 `baserust/.env`。
 
 `just` 的其他目标：`just up`（整栈）、`just ps`、`just down`、`just check`（脚本和配置的静态检查，和 CI 一样）、`just test-scripts`（部署 / 备份 / 起项目等脚本的测试）。
 

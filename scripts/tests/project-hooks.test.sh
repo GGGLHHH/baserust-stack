@@ -99,7 +99,7 @@ check "第三方镜像不删" yes "$(image_exists "$N-cache:1.0")"
 # 底座的服务装作已经导出过(只构建项目镜像,不用等 Rust 编译):app / migrate / web 是假 tag,第三方是 compose 里的版本
 mkdir -p "$PROD_OUT/images"
 for svc in app migrate web; do echo "$N-$svc:${svc}0000000000 sha256:0" >"$PROD_OUT/images/$N-$svc.id"; done
-for repo in postgres nginx pgsty/minio nats; do
+for repo in postgres nginx pgsty/minio nats redis; do
   ref="$(sed -n "s#^ *image: *\($repo:[^ ]*\).*#\1#p" baserust/docker-compose.prod.yml | head -n 1)"
   echo "$ref sha256:0" >"$PROD_OUT/images/$(echo "$repo" | tr '/' '_').id"
 done
@@ -140,7 +140,7 @@ P="$(unpack)"
 check "包里没有 compose.project.yml" no "$(exists "$P/compose.project.yml")"
 check "docker-compose.prod.yml = 原文件只换了 tag 占位" same "$(sed -e 's/\${APP_IMAGE_TAG:-latest}/app0000000000/' -e 's/\${MIGRATE_IMAGE_TAG:-latest}/migrate0000000000/' baserust/docker-compose.prod.yml | cmp -s - "$P/docker-compose.prod.yml" && echo same || echo differs)"
 check "compose.web.yml = 原文件只换了 tag 占位" same "$(sed 's/\${WEB_IMAGE_TAG:-latest}/web0000000000/' deploy/prod/compose.web.yml | cmp -s - "$P/compose.web.yml" && echo same || echo differs)"
-check "VERSION 里只有底座的 7 个镜像" "app migrate web postgres nginx minio nats" "$(sed -n 's/^image \([^:]*\):.*/\1/p' "$P/VERSION" | words)"
+check "VERSION 里只有底座的 8 个镜像" "app migrate web postgres nginx minio nats redis" "$(sed -n 's/^image \([^:]*\):.*/\1/p' "$P/VERSION" | words)"
 check "部署包的文件清单不变" "VERSION backup.sh compose.web.yml deploy.sh docker-compose.prod.yml keys lib.sh nginx.conf restore.sh rollback.sh scripts seed.prod.toml" \
   "$(ls "$P" | LC_ALL=C sort | words)"
 
