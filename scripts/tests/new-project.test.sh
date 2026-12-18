@@ -25,7 +25,7 @@ export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_
 export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always \
   GIT_CONFIG_KEY_1=core.autocrlf GIT_CONFIG_VALUE_1=false GIT_CONFIG_KEY_2=commit.gpgsign GIT_CONFIG_VALUE_2=false
 # 当前 shell 里的端口变量会盖过 .env 文件,影响 compose 的解析结果
-unset NGINX_PORT APP_PORT IDM_PORT PG_PORT MINIO_PORT MINIO_CONSOLE_PORT NATS_PORT DBHUB_PORT DEV_BIND COMPOSE_PROJECT_NAME
+unset NGINX_PORT APP_PORT IDM_PORT PG_PORT MINIO_PORT MINIO_CONSOLE_PORT NATS_PORT REDIS_PORT DBHUB_PORT DEV_BIND COMPOSE_PROJECT_NAME
 
 fails=0
 check() { # $1=说明 $2=期望 $3=实际
@@ -87,13 +87,13 @@ run 0 env -C "$S" docker compose config
 check "compose 解析出来的项目名" "name: shop-stack" "$(grep '^name:' "$WORK/out")"
 published() { sed -n 's/^ *published: "\([0-9]*\)"/\1/p' "$WORK/out" | sort -n | tr '\n' ' '; }
 check "compose 发布的端口全是项目自己的" \
-  "$(for k in NGINX_PORT APP_PORT IDM_PORT PG_PORT MINIO_PORT MINIO_CONSOLE_PORT NATS_PORT DBHUB_PORT; do port $k; done | sort -n | tr '\n' ' ')" "$(published)"
-check "除 nginx 外都只绑回环" 7 "$(grep -c 'host_ip: 127.0.0.1' "$WORK/out")"
+  "$(for k in NGINX_PORT APP_PORT IDM_PORT PG_PORT MINIO_PORT MINIO_CONSOLE_PORT NATS_PORT REDIS_PORT DBHUB_PORT; do port $k; done | sort -n | tr '\n' ' ')" "$(published)"
+check "除 nginx 外都只绑回环" 8 "$(grep -c 'host_ip: 127.0.0.1' "$WORK/out")"
 check "后端监听端口" "BIND_ADDR=0.0.0.0:$(port BACKEND_DEV_PORT)" "$(grep '^BIND_ADDR=' "$S/baserust/.env.example")"
 check "后端连的数据库端口" 5 "$(grep -c "^[A-Z]*_DB_PORT=$(port PG_PORT)\$" "$S/baserust/.env.example")"
 check "前端代理到自己的后端" "BACKEND_ORIGIN=http://localhost:$(port BACKEND_DEV_PORT)" "$(grep '^BACKEND_ORIGIN=' "$S/basereact/.env.example")"
 check "没有 .env 时前端也用自己的端口" 2 "$(grep -cE "\?\? ('http://localhost:$(port BACKEND_DEV_PORT)'|$(port FRONTEND_DEV_PORT)\))" "$S/basereact/vite.config.ts")"
-check "底座的端口一个不剩" "" "$(cd "$S" && grep -nwE '5821|9862|9863|2224|3777|6453|6454|8137|7621' baserust/.env.example baserust/justfile basereact/.env.example basereact/vite.config.ts || true)"
+check "底座的端口一个不剩" "" "$(cd "$S" && grep -nwE '5821|9862|9863|2224|2225|3777|6453|6454|8137|7621' baserust/.env.example baserust/justfile basereact/.env.example basereact/vite.config.ts || true)"
 for f in .github baserust/.github basereact/.github; do
   check "$f 不收依赖升级 PR" "$(grep -c 'package-ecosystem:' "$S/$f/dependabot.yml")" "$(grep -c '^    open-pull-requests-limit: 0$' "$S/$f/dependabot.yml")"
 done

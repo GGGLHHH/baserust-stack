@@ -15,7 +15,7 @@
 #   migrate-export.sh / migrate-import.sh   换服务器时的数据迁移脚本
 # 升级时把 update/ 整个传到服务器的一个空目录,进去执行 bash <项目名>-deploy_<时间>.run。
 # 自家镜像的 tag 是镜像 ID 的前 12 位,打包时写进包里的 compose:服务器上每一版各有各的镜像,能退回上一版,缺了会当场报错。
-# 第三方镜像(postgres / nginx / minio / nats)也一起导出:服务器不用连 Docker Hub。版本取自 docker-compose.prod.yml。
+# 第三方镜像(postgres / nginx / minio / nats / redis)也一起导出:服务器不用连 Docker Hub。版本取自 docker-compose.prod.yml。
 # 包里的 .env 来自本机 .env.prod(含全部生产密钥),只在本机和服务器之间传,别外传。
 # 项目钩子(派生项目自己的服务、镜像,底座里没有;见 scripts/prod/README.md「项目钩子」),在 deploy/prod/ 下:
 #   compose.project.yml   进部署包,叠在两份 compose 之上;里面自家镜像的 tag 占位照样换成这一版的,第三方镜像一起导出
@@ -31,11 +31,11 @@ die() { echo "❌ $*" >&2; exit 1; }
 # 自家镜像名读到项目名后才定(IMAGES):<项目名>-<服务名>,和 compose 里的 image: 一致。
 COMPOSE_PROD=baserust/docker-compose.prod.yml
 COMPOSE_WEB=deploy/prod/compose.web.yml
-SERVICES=(app migrate web postgres nginx minio nats)
-KINDS=(build build build pull pull pull pull)
-CONTEXTS=(baserust baserust basereact "" "" "" "")
-DOCKERFILES=(baserust/Dockerfile baserust/Dockerfile basereact/Dockerfile "" "" "" "")
-BUILD_TARGETS=(runtime migrate runner "" "" "" "")
+SERVICES=(app migrate web postgres nginx minio nats redis)
+KINDS=(build build build pull pull pull pull pull)
+CONTEXTS=(baserust baserust basereact "" "" "" "" "")
+DOCKERFILES=(baserust/Dockerfile baserust/Dockerfile basereact/Dockerfile "" "" "" "" "")
+BUILD_TARGETS=(runtime migrate runner "" "" "" "" "")
 REFS=()
 for svc in "${SERVICES[@]}"; do
   case "$svc" in app|migrate|web) REFS+=(""); continue ;; minio) repo=pgsty/minio ;; *) repo="$svc" ;; esac
@@ -118,6 +118,8 @@ for f in "$SECRETS/keys/prod-ed25519.pem" "$SECRETS/keys/prod-ed25519.pub.pem" "
 done
 NAME="$(sed -n 's/^COMPOSE_PROJECT_NAME=//p' "$ENV_PROD" | tail -n 1 | tr -d '\r' | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")"
 [ -n "$NAME" ] || die "$ENV_PROD 里没有 COMPOSE_PROJECT_NAME"
+# 底座后来加的、没有它 compose 起不来的配置项:老的 .env.prod 里没有,在这里就停下
+grep -q '^REDIS_PASSWORD=.' "$ENV_PROD" || die "$ENV_PROD 缺 REDIS_PASSWORD:先 ./scripts/prod/init.sh --add-missing(只补缺的,已有的不动)"
 # 项目钩子的配置项(project.env.template)要先补进 .env.prod:漏了 compose 起不来,在这里就停下
 if [ -f "$HOOKS/project.env.template" ]; then
   for key in $(sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' "$HOOKS/project.env.template"); do

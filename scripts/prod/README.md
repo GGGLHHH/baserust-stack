@@ -49,7 +49,7 @@
 | `./scripts/prod/build.sh app web` | 只构建 / 拉取指定的 | 指定的,不管有没有变化 |
 | `./scripts/prod/build.sh --all` | 全部 | 全部(新服务器首次部署用) |
 
-服务名:自家镜像 `app`(app + idm 共用)、`migrate`、`web`;第三方 `postgres` `nginx` `minio`(建桶的 minio-init 也用它,自带 mc)`nats`;
+服务名:自家镜像 `app`(app + idm 共用)、`migrate`、`web`;第三方 `postgres` `nginx` `minio`(建桶的 minio-init 也用它,自带 mc)`nats` `redis`;
 再加上[项目钩子](#项目钩子派生项目自己的服务镜像密钥)里的。
 
 - **默认走国内源**:基础镜像缺了从 DaoCloud / 1ms 镜像站拉下来再打上原名(gcr.io 的 distroless 走 DaoCloud),
@@ -57,7 +57,7 @@
 - **不连 GitHub**:baserust 依赖的 `rust-idm` / `rust-content` 直接用本仓库的子模块源码(`git archive` 出当前提交)。
   打包前会核对子模块提交号和 `baserust/Cargo.lock` 一致,不一致就停下 —— 先 `git submodule update` 对齐。
 - 部署包里有 `VERSION`:总仓库和各子模块的提交号,每个镜像的名字和 ID;带着没提交的改动打包会标出来(这种包没法从仓库复现)。
-- **镜像版本**:自家镜像的 tag 是镜像 ID 的前 12 位,写死在包里的 compose 中;第三方镜像(postgres / nginx / minio / nats)的版本写死在
+- **镜像版本**:自家镜像的 tag 是镜像 ID 的前 12 位,写死在包里的 compose 中;第三方镜像(postgres / nginx / minio / nats / redis)的版本写死在
   `baserust/docker-compose.prod.yml`,升级就改那里(开发用的 `docker-compose.yml` 一起改,`just check` 会查两份一致)。
   minio 升级会改盘上格式、退不回去,postgres 换大版本要导出再导入:升之前先备份。
 - 自动模式比的是「上次导出的」,不是「服务器上的」:打了包就要把那次的 `update/` 部署上去。跳过了某次部署,服务器会在动手之前
@@ -143,7 +143,7 @@ TRANSCODER_WORKERS=2
 ### project-images
 
 - 每行 `服务名 Dockerfile 构建上下文 [target]`,空白分隔,`#` 起是注释。路径从总仓库根目录算,不能有空格。
-- 服务名:小写字母、数字、横线,字母开头,不能和底座的服务重名(`app migrate web postgres nginx minio nats`)。镜像名是 `<项目名>-<服务名>`。
+- 服务名:小写字母、数字、横线,字母开头,不能和底座的服务重名(`app migrate web postgres nginx minio nats redis`)。镜像名是 `<项目名>-<服务名>`。
 - `compose.project.yml` 里必须用到它的 tag 占位,否则打包前就停下(名字写错时最常见)。
 - 构建方式和自家镜像一样:linux/amd64、`--provenance=false`(内容没变 ID 就不变,才能「没变化就不导出」);国内源模式下传
   `APT_MIRROR` / `CARGO_MIRROR` / `NPM_REGISTRY` 三个 build arg(Dockerfile 里声明了才用得上,没声明的 docker 只提示一句);
@@ -202,7 +202,7 @@ TRANSCODER_WORKERS=2
 9. 装每日备份的定时任务;旧版本只留最近 3 版(`DEPLOY_KEEP_RELEASES`),多出来的连同它们的自家镜像一起删。
    第三方镜像不删(同机别的项目可能在用),升过版本后想腾空间就自己 `docker image rm`。
 
-数据全在 `DEPLOY_DIR/data/`(postgres / minio / nats),部署只换镜像和配置,不动数据。
+数据全在 `DEPLOY_DIR/data/`(postgres / minio / nats / redis),部署只换镜像和配置,不动数据。
 
 ## 回滚
 
@@ -257,7 +257,7 @@ bash restore.sh /opt/<项目名>-backup/<时间>              # 库 + 文件;--d
 ```
 
 1. 校验备份,恢复到一个临时库并逐表核对行数,文件复制到临时目录。这时网站还在正常跑,任何一步不对都停下,现有数据没动。
-2. 停 app / idm / web / nginx,换上恢复出来的库和文件,清空 JetStream,再启动并经网关检查。停机时间主要是重启的时间。
+2. 停 app / idm / web / nginx,换上恢复出来的库和文件,清空 JetStream 和 Redis,再启动并经网关检查。停机时间主要是重启的时间。
 3. 恢复前的库改名成 `<库名>_before_restore`、文件留在 `data/minio.before-restore`。确认没问题后照最后打印的命令删。
 
 备份比现在的程序旧:启动时自动跑迁移补上。备份比程序新(先回滚了程序):先部署备份里 `VERSION` 写的那一版。
@@ -274,6 +274,8 @@ bash restore.sh /opt/<项目名>-backup/<时间>              # 库 + 文件;--d
   JetStream 清空,让发件箱把最近 7 天的事件按原顺序重发一遍:「已发布、下游还没消费」的不会丢;底座的投影器按编号去重,重复收到没有副作用。
   不能留着旧的 JetStream 不管:里面有备份时刻之后的事件,会被写进读模型,编号还会和恢复后新产生的事件撞上。
   **项目自己加的消费者也必须能重复收**(发邮件、扣费这类要自己按事件编号去重)—— JetStream 本来就只保证至少一次。
+- **Redis 不备份**:底座只在里面放丢了能重来的东西(缓存、限流计数、短信验证码)。恢复时清空,程序自己重新取;
+  不能留着旧的:里面缓存的是另一个时间点的数据。**项目要是在里面放还没写进数据库的数据**(如攒着批量落库的计数),恢复会丢掉这部分。
 
 ### 恢复演练
 
@@ -289,6 +291,17 @@ bash restore.sh /opt/<项目名>-backup/<时间>              # 库 + 文件;--d
 5. 收掉:`docker compose -p <项目名>-drill -f docker-compose.prod.yml -f compose.web.yml down`,再删 `/opt/<项目名>-drill` 和本机的 `/tmp/drill*`。
 
 ## 特定版本的升级说明
+
+### 升级到带 Redis 的版本
+
+1. **本机先补配置**:`./scripts/prod/init.sh --add-missing`,补上 `REDIS_PASSWORD`。漏了 `build.sh` 会停下提示。
+2. 照常打包部署。部署包多一个 `redis` 镜像;`build.sh` 的自动模式会导出它(没导出过的都会导出)。
+3. 内存:Redis 的数据最多占 `REDIS_MAXMEMORY`(缺省 256 MB),容器上限 `REDIS_MEM_LIMIT`(缺省 512 MB)。小机器在 `.env.prod` 里调小。
+4. 部署那一刻还没用掉的短信验证码会失效,用户重新获取一次就行。
+
+Redis 挂了不会整站不可用:缓存退回查库、限流退回本机计数,只有手机号登录报 503;恢复后自动连上,不用重启。
+`/readyz` 和后台「系统监控」里能看到它的状态。手动看:`docker compose … exec redis redis-cli info memory`(密码已配在容器里)。
+回滚到没有 Redis 的版本:容器会被清掉,`data/redis` 留着,不用管。
 
 ### 从多租户之前的版本升级
 
@@ -498,7 +511,7 @@ pg 缺省不设上限。数据量上来、机器内存富余时在 `.env.prod` �
    - 空间:导出要数据量 2 倍、导入要 3 倍的空闲空间。
 4. 验证后切 DNS。JWT 密钥和旧服务器不同的话,所有人需要重新登录一次。
 
-NATS 不用迁移:导入时清空新服务器的 JetStream,由发件箱把最近 7 天的事件重发一遍(见上面「三份数据的时间点」)。
+NATS 不用迁移:导入时清空新服务器的 JetStream,由发件箱把最近 7 天的事件重发一遍(见上面「三份数据的时间点」)。Redis 也不迁移,导入时清空。
 
 ## 测试
 

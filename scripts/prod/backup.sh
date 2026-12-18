@@ -19,6 +19,7 @@
 #
 # 三份数据的时间点:先导库,再复制文件,所以库里引用的文件都在(备份期间新传的文件会多出来,没有害处;恰好在这期间
 # 删掉的文件,恢复后那条记录打不开)。NATS 不备份,恢复时从库里的发件箱重建(见 lib.sh 的 reset_jetstream)。
+# Redis 不备份(缓存、计数、短信验证码),恢复时清空(见 lib.sh 的 reset_redis)。
 # 不含 .env、密钥:它们的来源是打包那台机器上的 .env.prod 和 prod-secrets/,在那边备份。
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail

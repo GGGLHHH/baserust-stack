@@ -1,8 +1,8 @@
 # baserust-stack 常用命令。用法:just <目标>
 
-# 基础设施容器 —— pg(+迁移)· minio(+建桶)· nats · dbhub。
+# 基础设施容器 —— pg(+迁移)· minio(+建桶)· nats · redis · dbhub。
 # 后端 / 前端在本机手动起:baserust 里 just dev,basereact 里 pnpm dev(连接配置见各自 .env)。
-infra_services := "pg migrate minio minio-init nats dbhub"
+infra_services := "pg migrate minio minio-init nats redis dbhub"
 
 # 只起基础容器(改了迁移要重建 migrate 镜像:just infra --build)
 infra *flags:

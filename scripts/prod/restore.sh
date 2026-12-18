@@ -130,6 +130,7 @@ if [ -n "$DB" ]; then
   rename_db "$PGD" "$OLD_DB" || die "改名失败,现有数据没动;服务已停,起回来:$COMPOSE_HINT up -d"
   rename_db "$NEW_DB" "$PGD" || { rename_db "$OLD_DB" "$PGD"; die "改名失败,已改回原来的库;服务已停,起回来:$COMPOSE_HINT up -d"; }
   reset_jetstream
+  reset_redis
 fi
 if [ -n "$FILES" ]; then
   "${COMPOSE[@]}" stop minio || die "停 minio 失败"

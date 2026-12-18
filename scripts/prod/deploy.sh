@@ -4,7 +4,7 @@
 # 检查 → 载入镜像(部署包旁边 images/ 下有的才载入,没有的沿用本机已有的)→ 升级时先备份一次数据库(原来的服务还在跑)
 # → 配置存进 DEPLOY_DIR/releases/<包名>/ 并装到 DEPLOY_DIR → 起数据库、把账号对齐到 .env
 # → up -d 并等全部健康检查通过、经网关请求一遍 → 装每日备份的定时任务、清掉多余的旧版本。
-# 数据(DEPLOY_DIR/data 下的 postgres / minio / nats)不会被动。出问题退回上一版:DEPLOY_DIR/rollback.sh。
+# 数据(DEPLOY_DIR/data 下的 postgres / minio / nats / redis)不会被动。出问题退回上一版:DEPLOY_DIR/rollback.sh。
 # compose 项目名取 .env 的 COMPOSE_PROJECT_NAME:同一台服务器上多个项目各用各的名字、端口和目录。
 #
 # 环境变量:DEPLOY_DIR(部署目录,缺省取 .env)、DEPLOY_SKIP_BACKUP=1(升级前不备份库)、

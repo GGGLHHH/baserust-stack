@@ -13,7 +13,8 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 PROJECT="$(sed -n 's/^name: //p' compose.yaml)-e2e"
 start="${E2E_STACK_PORT:-18700}"
 export NGINX_PORT="$start" APP_PORT=$((start + 1)) IDM_PORT=$((start + 2)) PG_PORT=$((start + 3)) MINIO_PORT=$((start + 4)) \
-  MINIO_CONSOLE_PORT=$((start + 5)) NATS_PORT=$((start + 6)) DBHUB_PORT=$((start + 7))
+  MINIO_CONSOLE_PORT=$((start + 5)) NATS_PORT=$((start + 6)) DBHUB_PORT=$((start + 7)) \
+  REDIS_PORT=$((start + 8))
 COMPOSE=(docker compose -p "$PROJECT")
 # 不起 dbhub:给 AI 工具连库用的,和业务无关
 SERVICES=(nginx web app idm)
