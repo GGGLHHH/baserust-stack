@@ -8,7 +8,7 @@
 #   ./scripts/prod/init.sh --name shop --port 8080 --domain admin.example.com
 #   ./scripts/prod/init.sh --force                 覆盖已有的(⚠️ 换了密码 / 密钥,已部署的服务器要重新部署)
 #   ./scripts/prod/init.sh --add-missing           升级用:把模板里新加、.env.prod 还没有的配置项补进去
-#                                                  (CHANGE-ME 换成随机密码),已有的值一个都不动
+#                                                  (CHANGE-ME 换成随机密码、随机值占位照样生成),已有的值一个都不动
 #   ./scripts/prod/init.sh --rotate jwt|db|minio   只换这一类密钥,别的不动;之后重新打包部署就生效
 #                                                  jwt:所有人要重新登录;db:全部数据库账号(含超级用户);minio:对象存储账号
 #
@@ -23,6 +23,8 @@
 # (--add-missing 时只补缺的)。每行「键=值」,值里可以写随机值占位(见下面的 expand_placeholders):
 #   MEDIA_KEY_SECRET={{random_hex:64}}
 # 写成 CHANGE-ME 的原样留着,要人手填(填好之前 build.sh 不打包)。PROJECT_HOOKS_DIR=<目录> 换个地方找它(测试用)。
+# 底座模板(baserust/.env.prod)也用同样的占位,给「不是随便一串密码」的密钥(如 OPS_SECRET_KEY={{random_base64:32}});
+# 底座模板里的 CHANGE-ME 则一律换成随机密码。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 
@@ -63,18 +65,18 @@ command -v openssl >/dev/null || die "需要 openssl"
 
 rand() { openssl rand -hex "${1:-24}"; }
 
-# ── 项目钩子:project.env.template ─────────────────────
+# ── 随机值占位(底座模板和项目钩子 project.env.template 都用)──
 # 值里的占位换成随机值,同一行可以有几个,每个各生成一次:
 #   {{random:N}}         N 个字母和数字(A-Z a-z 0-9),适合密码
 #   {{random_hex:N}}     N 个十六进制字符(0-9 a-f)
 #   {{random_base64:N}}  N 字节随机数据的 base64(标准字母表,带 = 补位),适合「32 字节密钥,base64 编码」这类
 # N 是 1–1024。别的 {{…}} 都算写错了,报错。
 # 结果放在 EXPANDED 里(不用 $(...):里面 die 只退出子 shell,外面照样往下走)。
-expand_placeholders() { # $1=值 $2=键(报错用)
-  local v="$1" kind n gen
+expand_placeholders() { # $1=值 $2=键 $3=出自哪个模板(这两个报错用,缺省项目模板)
+  local v="$1" kind n gen src="${3:-$PROJECT_TEMPLATE}"
   while [[ "$v" =~ \{\{([a-z_0-9]+):([0-9]+)\}\} ]]; do
     kind="${BASH_REMATCH[1]}"; n="$((10#${BASH_REMATCH[2]}))"
-    [ "$n" -ge 1 ] && [ "$n" -le 1024 ] || die "$PROJECT_TEMPLATE 的 $2:{{$kind:$n}} 的长度要在 1–1024"
+    [ "$n" -ge 1 ] && [ "$n" -le 1024 ] || die "$src 的 $2:{{$kind:$n}} 的长度要在 1–1024"
     case "$kind" in
       random)
         gen=
@@ -82,11 +84,11 @@ expand_placeholders() { # $1=值 $2=键(报错用)
         gen="${gen:0:n}" ;;
       random_hex) gen="$(openssl rand -hex $(((n + 1) / 2)))"; gen="${gen:0:n}" ;;
       random_base64) gen="$(openssl rand -base64 "$n" | tr -d '\r\n')" ;;
-      *) die "$PROJECT_TEMPLATE 的 $2:不认识的占位 {{$kind:…}}(只有 random / random_hex / random_base64)" ;;
+      *) die "$src 的 $2:不认识的占位 {{$kind:…}}(只有 random / random_hex / random_base64)" ;;
     esac
     v="${v/"${BASH_REMATCH[0]}"/"$gen"}"
   done
-  case "$v" in *'{{'*|*'}}'*) die "$PROJECT_TEMPLATE 的 $2:占位写错了(要写成 {{random:32}} 这样):$1" ;; esac
+  case "$v" in *'{{'*|*'}}'*) die "$src 的 $2:占位写错了(要写成 {{random:32}} 这样):$1" ;; esac
   EXPANDED="$v"
 }
 
@@ -179,6 +181,7 @@ if [ -n "$ADD_MISSING" ]; then
     esac
     case "$line" in
       *=CHANGE-ME*) lines+=("$key=$(rand 24)") ;;
+      *=*'{{'*) expand_placeholders "${line#*=}" "$key" "$TEMPLATE"; lines+=("$key=$EXPANDED") ;;
       # 这两项的模板值会改变已经在跑的部署:绑回环,「nginx 直接对公网」「外层代理在另一台机器」的就断站;开限流,
       # TRUSTED_PROXY_HOPS 配小了的会所有人共用一个限流键。补成「和没有这一行时一样」,要不要改由人看过再定。
       NGINX_BIND=*) lines+=("NGINX_BIND="); review+=("NGINX_BIND") ;;
@@ -226,7 +229,7 @@ fi
 MINIO_KEY="minio$(rand 8)"
 MINIO_SECRET="$(rand 24)"
 
-# 模板里每个 CHANGE-ME 换成随机值;MinIO 的 root 账号和 app 用的 S3 凭据必须是同一对。
+# 模板里每个 CHANGE-ME、每个随机值占位换成随机值;MinIO 的 root 账号和 app 用的 S3 凭据必须是同一对。
 mkdir -p "$(dirname "$ENV_OUT")"
 trap 'rm -f "$ENV_OUT.tmp"' EXIT   # 中途失败不留带密码的临时文件
 echo "▶ 生成 $ENV_OUT"
@@ -247,6 +250,7 @@ echo "▶ 生成 $ENV_OUT"
       MINIO_USER=*|S3_ACCESS_KEY=*) echo "$key=$MINIO_KEY" ;;
       MINIO_PASSWORD=*|S3_SECRET_KEY=*) echo "$key=$MINIO_SECRET" ;;
       *=CHANGE-ME*) echo "$key=$(rand 24)" ;;
+      *=*'{{'*) expand_placeholders "${line#*=}" "$key" "$TEMPLATE"; echo "$key=$EXPANDED" ;;
       *) echo "$line" ;;
     esac
   done < "$TEMPLATE"
