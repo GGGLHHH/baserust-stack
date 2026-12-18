@@ -2,7 +2,8 @@
 # 一次性生成生产配置(本机执行,生成的文件都在 .gitignore 里,绝不入库):
 #   .env.prod                       生产环境变量,所有密码随机生成;部署时整份覆盖服务器上的 .env
 #   prod-secrets/keys/prod-ed25519.pem / .pub.pem   JWT 签发 / 验签密钥对
-#   prod-secrets/seed.prod.toml     首个超管账号(随机密码,只在这里打印一次)
+#   prod-secrets/seed.prod.toml     系统所有者 + 默认超管两个账号(各自随机密码,只在这里打印一次)
+#                                   系统所有者在后台任何列表里都看不到,只用来任免超管、看系统监控;日常管理用默认超管
 #
 #   ./scripts/prod/init.sh                         项目名 baserust,nginx 监听 80
 #   ./scripts/prod/init.sh --name shop --port 8080 --domain admin.example.com
@@ -64,6 +65,18 @@ PROJECT_TEMPLATE="${PROJECT_HOOKS_DIR:-deploy/prod}/project.env.template"
 command -v openssl >/dev/null || die "需要 openssl"
 
 rand() { openssl rand -hex "${1:-24}"; }
+
+# seed 模板里「默认超管」那一段:[[users]] 开头、含 CHANGE_ME_superadmin_password 占位的那一段(按空行分段;
+# Windows 上模板可能是 CRLF 检出,先去掉回车)。没有 → 空串(底座太旧)。
+superadmin_block() {
+  awk 'BEGIN { RS = ""; ORS = "\n" } !found && /\[\[users\]\]/ && /CHANGE_ME_superadmin_password/ { print; found = 1 }' \
+    < <(tr -d '\r' <"$SEED_TEMPLATE")
+}
+# 生成好的 seed 里,密码为 $1 的那条账号的用户名(打印给人看用)
+seed_username_for() {
+  awk -v pw="$1" -F'"' '/^[[:space:]]*username[[:space:]]*=/ { u = $2 } !found && index($0, pw) { print u; found = 1 }' \
+    < <(tr -d '\r' <"$2")
+}
 
 # ── 随机值占位(底座模板和项目钩子 project.env.template 都用)──
 # 值里的占位换成随机值,同一行可以有几个,每个各生成一次:
@@ -199,8 +212,31 @@ if [ -n "$ADD_MISSING" ]; then
     lines+=("$PROJECT_LINE")
     added+=("$key")
   done
-  if [ "${#added[@]}" -eq 0 ]; then
+  # seed:老部署的 seed.prod.toml 里没有默认超管(底座后来才加的)→ 从模板补上那一段,随机密码只打印一次
+  SEED_OUT="$SECRETS/seed.prod.toml"
+  SUPER_PW=
+  if [ -f "$SEED_OUT" ] && ! grep -qE '^[[:space:]]*platform_roles[[:space:]]*=.*"superadmin"' < <(tr -d '\r' <"$SEED_OUT"); then
+    block="$(superadmin_block)"
+    [ -n "$block" ] || die "seed 模板 $SEED_TEMPLATE 里没有默认超管(CHANGE_ME_superadmin_password),先更新 baserust 子模块"
+    SUPER_PW="$(rand 12)"
+    {
+      echo
+      echo "# ── 由 scripts/prod/init.sh --add-missing 于 $(date '+%Y-%m-%d %H:%M:%S') 补上:默认超管 ──"
+      printf '%s\n' "${block//CHANGE_ME_superadmin_password/$SUPER_PW}" | sed "s|@your-domain.example|@${DOMAIN:-example.com}|g"
+    } >>"$SEED_OUT"
+    chmod 600 "$SEED_OUT"
+  fi
+  if [ "${#added[@]}" -eq 0 ] && [ -z "$SUPER_PW" ]; then
     echo "✅ $ENV_OUT 不缺配置项,没有改动"
+    exit 0
+  fi
+  if [ -n "$SUPER_PW" ]; then
+    echo "✅ $SEED_OUT 补上了默认超管:$(seed_username_for "$SUPER_PW" "$SEED_OUT") / $SUPER_PW   ← 只显示这一次,记下来"
+    echo "  已经部署过的服务器不会自动建它(seed 只在全新部署时建超管,防止撤掉的超管在重启时被加回来):"
+    echo "  用系统所有者登录后台「账号」页,按这个用户名和密码建一个超管(再加进默认组织当管理员)"
+  fi
+  if [ "${#added[@]}" -eq 0 ]; then
+    echo "  下一步:没有新的配置项,不用重新打包"
     exit 0
   fi
   {
@@ -277,14 +313,17 @@ chmod 600 "$ENV_OUT"
 echo "▶ 生成 JWT 密钥对 $SECRETS/keys/"
 gen_jwt_keys
 
-echo "▶ 生成系统所有者账号 $SECRETS/seed.prod.toml"
+echo "▶ 生成系统所有者和默认超管账号 $SECRETS/seed.prod.toml"
 ADMIN_PW="$(rand 12)"
+SUPER_PW="$(rand 12)"
 EMAIL_DOMAIN="${DOMAIN:-example.com}"
 sed -e "s|CHANGE_ME_strong_random_password|$ADMIN_PW|" \
-    -e "s|owner@your-domain.example|owner@$EMAIL_DOMAIN|" \
+    -e "s|CHANGE_ME_superadmin_password|$SUPER_PW|" \
+    -e "s|@your-domain.example|@$EMAIL_DOMAIN|g" \
     "$SEED_TEMPLATE" > "$SECRETS/seed.prod.toml"
-grep -q "$ADMIN_PW" "$SECRETS/seed.prod.toml" || die "seed 模板格式变了,没替换到密码"
 chmod 600 "$SECRETS/seed.prod.toml"
+grep -q "$ADMIN_PW" "$SECRETS/seed.prod.toml" || die "seed 模板格式变了,没替换到系统所有者的密码"
+grep -q "$SUPER_PW" "$SECRETS/seed.prod.toml" || die "seed 模板里没有默认超管(CHANGE_ME_superadmin_password),先更新 baserust 子模块"
 
 echo
 echo "✅ 生产配置已生成(都在 .gitignore 里)"
@@ -293,6 +332,7 @@ manual_hint
 if [ "$BIND" = 0.0.0.0 ]; then
   echo "  nginx 直接对外:TRUSTED_PROXY_HOPS 已设成 1。前面其实还有代理的话改回 2,并用云安全组挡住公网直连这个端口"
 fi
-echo "  系统所有者账号:owner / $ADMIN_PW   ← 只显示这一次,记下来;首次登录后在个人页改掉(超管在后台「账号」页任命)"
+echo "  默认超管账号:$(seed_username_for "$SUPER_PW" "$SECRETS/seed.prod.toml") / $SUPER_PW   ← 只显示这一次,记下来;日常管理用它,首次登录后在个人页改密码"
+echo "  系统所有者账号:$(seed_username_for "$ADMIN_PW" "$SECRETS/seed.prod.toml") / $ADMIN_PW   ← 只显示这一次,妥善保管;它在后台任何列表里都看不到,只用来任免超管、看系统监控"
 echo "  ⚠️ 备份 .env.prod 和 prod-secrets/:包里的密码和密钥都从这里来,丢了只能全部换一遍"
 echo "  下一步:./scripts/prod/build.sh --all"
