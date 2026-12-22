@@ -53,6 +53,12 @@ http {
     client_max_body_size 0;
     server {
         listen 8080; listen 3000; listen 9000;
+        # 就绪检查:容器里有 /tmp/down 就回 503(模拟数据库挂了)
+        location = /readyz {
+            default_type application/json;
+            if (-f /tmp/down) { return 503 '{"status":"unavailable","checks":{"db_app":{}}}'; }
+            return 200 '{"status":"ok","checks":{"db_app":{}}}';
+        }
         location = /api/v1/backend-413 {
             default_type application/json;
             return 413 '{"code":"payload_too_large","error":"from backend"}';
@@ -145,6 +151,22 @@ suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = �
   check "presign 直传:60 MB 被 nginx 拒,统一错误体" "413 $TOO_LARGE" "$(status_of "$out") $(body_of "$out")"
   out="$(req POST /api/v1/backend-413 1024)"
   check "后端自己回的 413 原样透传" '413 {"code":"payload_too_large","error":"from backend"}' "$(status_of "$out") $(body_of "$out")"
+
+  echo "  -- 就绪入口(给外部监控)"
+  out="$(req GET /ready 0)"
+  check "/ready:app 和 idm 都就绪 → 200,不带细节" "200 ok" "$(status_of "$out") $(body_of "$out")"
+  for role in app idm; do
+    req GET /ready 0 >/dev/null   # 先存一份「就绪」的结果
+    docker exec "$PREFIX-$role" touch /tmp/down
+    check "/ready:3 秒内用缓存的结果,带参数也一样" 200 "$(status_of "$(req GET "/ready?x=$role" 0)")"
+    sleep 4
+    out="$(req GET /ready 0)"
+    check "/ready:$role 没就绪 → 503,不带细节" "503 unavailable" "$(status_of "$out") $(body_of "$out")"
+    docker exec "$PREFIX-$role" rm /tmp/down
+    sleep 4
+  done
+  check "/ready:恢复后又是 200" 200 "$(status_of "$(req GET /ready 0)")"
+  check "/_ready/app 不对外" 404 "$(status_of "$(req GET /_ready/app 0)")"
 
   echo "  -- 网关自己的存活探针"
   check "/nginx-health 容器内可达" 200 "$(status_of "$(req GET /nginx-health 0)")"
