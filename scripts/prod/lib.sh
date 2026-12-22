@@ -239,6 +239,7 @@ start_stack() {
   fi
   rebuild_search_if_needed
   check_gateway
+  purge_cdn
   echo "$stamps" >"$MOUNT_STAMP"
 }
 
@@ -281,6 +282,22 @@ check_gateway() {
     fi
     echo "  ✓ $path → $code"
   done
+}
+
+# 部署后清一次 CDN 里的公开页面:旧页面引用的 JS 文件在新版本里已经没了。放在链路验过之后 —— 早清的话,源站重启那几秒
+# CDN 手里就没有能兜底的旧页面。app 容器里配了 CDN_PURGE_TAG(项目钩子给)和 Cloudflare 凭据才清;清不掉只提醒,
+# 缓存自己会过期。凭据从 curl 的标准输入给,不出现在进程列表里。
+purge_cdn() {
+  "${COMPOSE[@]}" exec -T app sh -c '[ -n "${CDN_PURGE_TAG:-}" ] && [ -n "${CLOUDFLARE_ZONE_ID:-}" ] && [ -n "${CLOUDFLARE_API_TOKEN:-}" ]' </dev/null 2>/dev/null || return 0
+  step "清 CDN 里的公开页面"
+  if "${COMPOSE[@]}" exec -T app sh -c '
+    printf "header = \"Authorization: Bearer %s\"\n" "$CLOUDFLARE_API_TOKEN" | curl -fsS -K - -o /dev/null -m 15 --retry 3 --retry-all-errors \
+      -H "Content-Type: application/json" -d "{\"tags\":[\"$CDN_PURGE_TAG\"]}" \
+      "https://api.cloudflare.com/client/v4/zones/$CLOUDFLARE_ZONE_ID/purge_cache"' </dev/null; then
+    echo "  ✓ 已清"
+  else
+    echo "  ⚠️ 没清成,旧页面最多再留两分钟" >&2
+  fi
 }
 
 # ── Redis ──────────────────────────────────────────────

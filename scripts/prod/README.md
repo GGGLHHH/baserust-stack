@@ -79,6 +79,10 @@
 
 这几个文件只在项目里有,同步底座时不会冲突。
 
+**部署后清 CDN**:公开页面放在 Cloudflare 缓存里的项目,在 `compose.project.yml` 里给 app 设 `CDN_PURGE_TAG`(响应的 `Cache-Tag`),
+`.env.prod` 里配 `CLOUDFLARE_ZONE_ID` 和 `CLOUDFLARE_API_TOKEN`(缓存清除权限)。部署、回滚、恢复备份时,经网关验过之后按这个标签清一次;
+没配就跳过,清不掉只提醒。
+
 ### 例子:转码服务 + 媒体主密钥
 
 `deploy/prod/project-images`(Dockerfile 是后端仓库里新加的 `baserust/Dockerfile.transcoder`):
@@ -490,9 +494,14 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 
 部署前想先验证:`ssh -L <本机端口>:127.0.0.1:<端口> <服务器>`,然后本机浏览器打开 `http://localhost:<本机端口>/health`。
 
+## 外部监控
+
+让外部的监控服务每分钟探 `https://<域名>/ready`:app、idm 和它们连的数据库、NATS 都通回 200,否则 503。
+不要探 `/health`:它只说明 app 进程活着,数据库挂了照样 200。
+
 ## 资源
 
-每个常驻容器有内存上限(`APP_MEM_LIMIT` 等,缺省值见 `baserust/docker-compose.prod.yml`),某个服务内存失控时被杀的是它自己,不是数据库;
+每个常驻容器有内存上限(`APP_MEM_LIMIT` 等,缺省值见 `baserust/docker-compose.prod.yml`,项目可以在 `compose.project.yml` 里收紧;合计给数据库和系统留出余量),某个服务内存失控时被杀的是它自己,不是数据库;
 pg 缺省不设上限。数据量上来、机器内存富余时在 `.env.prod` 里调 `PG_SHARED_BUFFERS`(一般给内存的 1/4,同时把 `PG_SHM_SIZE` 调到比它大)、
 `PG_EFFECTIVE_CACHE_SIZE`;别的参数用 `PG_EXTRA_ARGS`。超过 1 秒的 SQL 记在 pg 的日志里(`PG_LOG_MIN_DURATION`)。
 
