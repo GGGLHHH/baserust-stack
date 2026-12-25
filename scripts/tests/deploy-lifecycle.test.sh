@@ -13,7 +13,7 @@
 #   3. 换了数据库密码和 JWT 密钥的升级:密码真的生效(含超级用户),挂载密钥的容器重建
 #   4. 备份:在线、没变的文件和上一份共用、按份数清理、失败不留半成品也不动旧备份
 #   5. 恢复:库、文件回到备份那一刻,JetStream 清空、最近 7 天的事件重发;损坏的备份被拒、现有数据不动
-#   6. 缺镜像的包在动手之前被拒;起不来的版本部署失败并能退回
+#   6. 缺镜像的包、迁移在真数据上报错的包在动手之前被拒;起不来的版本部署失败并能退回
 #   7. 项目钩子:compose.project.yml 加的服务和镜像、project.env.template 的密钥随部署起来;回滚到没有它的版本时服务撤掉
 #   8. 旧服务器导出 → 导入(migrate-export.sh / migrate-import.sh),项目服务一起停、一起起
 set -euo pipefail
@@ -29,9 +29,11 @@ BK="$WORK/backup"
 PORT="${LIFECYCLE_PORT:-18581}"
 COMPOSE=(docker compose -p "$N" --project-directory "$D" -f "$D/docker-compose.prod.yml" -f "$D/compose.web.yml")
 mkdir -p "$WORK"
+rehearsal_left() { docker "$@" --filter "label=com.docker.compose.project=$N-rehearsal"; }   # 试跑迁移的临时库留下的东西;$@=ps -aq 之类
 cleanup() {
-  for id in $(docker ps -aq --filter "label=com.docker.compose.project=$N"); do docker rm -f -v "$id" >/dev/null 2>&1 || true; done
-  docker network rm "${N}_default" >/dev/null 2>&1 || true
+  for id in $(docker ps -aq --filter "label=com.docker.compose.project=$N") $(rehearsal_left ps -aq); do docker rm -f -v "$id" >/dev/null 2>&1 || true; done
+  for id in $(rehearsal_left volume ls -q); do docker volume rm "$id" >/dev/null 2>&1 || true; done
+  docker network rm "${N}_default" "$N-rehearsal_default" >/dev/null 2>&1 || true
   for img in $(docker image ls --format '{{.Repository}}:{{.Tag}}' --filter "reference=$N-*"); do docker image rm "$img" >/dev/null 2>&1 || true; done
   rm -rf "$WORK"
 }
@@ -53,7 +55,7 @@ pinned() { sed -n "s#^ *image: *\($1:[^ ]*\).*#\1#p" "$STACK/baserust/docker-com
 
 # ── 桩镜像 ─────────────────────────────────────────────
 NGINX="$(pinned nginx)"; POSTGRES="$(pinned postgres)"
-build_images() { # $1=版本号 $2=tag $3=要不要带第 2 条迁移 $4=web 的首页状态码
+build_images() { # $1=版本号 $2=tag $3=要不要带第 2 条迁移(bad = 再带一条在真数据上会报错的) $4=web 的首页状态码
   local c="$WORK/ctx-$1"
   mkdir -p "$c/migrations/app" "$c/migrations/idm"
   cat >"$c/app.conf" <<EOF
@@ -79,10 +81,11 @@ create table users (id int primary key);
 create table tenant_members (user_id int);
 SQL
   echo 'drop table tenant_members; drop table users;' >"$c/migrations/idm/0001_init.down.sql"
-  if [ "$3" = yes ]; then
+  if [ "$3" != no ]; then
     echo "alter table widgets add column price int not null default 7;" >"$c/migrations/app/0002_price.up.sql"
     echo "alter table widgets drop column price;" >"$c/migrations/app/0002_price.down.sql"
   fi
+  if [ "$3" = bad ]; then echo "alter table widgets add constraint only_one check (id < 2);" >"$c/migrations/app/0003_bad.up.sql"; fi
   # 照 sqlx migrate 的行为:跑没执行过的;库里有这个镜像不认识的编号就报错退出
   cat >"$c/migrate.sh" <<'SH'
 #!/bin/sh
@@ -208,6 +211,7 @@ pg_before="$(cid pg)"; idm_before="$(cid idm)"
 (cd "$STACK" && bash scripts/prod/init.sh --rotate jwt >/dev/null)
 make_pkg v1c t1
 deploy 0 v1c
+check "没有新迁移:不试跑" no "$(out_has '试跑')"
 check "只换 JWT 密钥:idm 重建了" no "$([ "$idm_before" = "$(cid idm)" ] && echo yes || echo no)"
 check "只换 JWT 密钥:数据库没动" "$pg_before" "$(cid pg)"
 idm_before="$(cid idm)"
@@ -218,6 +222,7 @@ build_images v2 t2 yes 200   # 用到时才建:部署成功后会清掉没有哪
 make_pkg v2 t2
 deploy 0 v2
 check "跑的是 v2" "v2 v2" "$(running)"
+check "有新迁移:先在备份上试跑过" yes "$(out_has '试跑这一版的迁移')"
 check "迁移执行了" 7 "$(sql 'select max(price) from app.widgets')"
 pw="$(sed -n 's/^POSTGRES_PASSWORD=//p' "$ENV_PROD")"
 check "超级用户的新密码生效" 1 "$("${COMPOSE[@]}" exec -T -e PGPASSWORD="$pw" pg sh -c 'psql -X -h "$(hostname -i | cut -d" " -f1)" -U "$POSTGRES_USER" -d "$POSTGRES_DB" -qAt -c "select 1"' </dev/null)"
@@ -298,9 +303,17 @@ app_before="$(cid app)"
 deploy 1 vmissing
 check "缺镜像:说明缺哪个" yes "$(out_has "本机缺镜像.*$N-app:nosuchtag")"
 check "缺镜像:现有服务没动" "$app_before v1c" "$(cid app) $(cat "$D/releases/.current")"
+build_images vbad tbad bad 200
+make_pkg vbad tbad
+deploy 1 vbad
+check "迁移在真数据上报错:说明没通过、是哪一条" "yes yes" "$(out_has '迁移没通过') $(out_has 'only_one')"
+check "迁移在真数据上报错:现有服务没动" "$app_before v1 v1 v1c no" "$(cid app) $(running) $(cat "$D/releases/.current") $(exists "$D/releases/vbad")"
+check "迁移在真数据上报错:库没动,前面那条能过的也没留下" "1 0" "$(sql "select (select count(*) from app._sqlx_migrations) || ' ' || (select count(*) from information_schema.columns where table_name = 'widgets' and column_name = 'price')")"
+check "试跑的临时库删干净了" "" "$(rehearsal_left ps -aq)$(rehearsal_left volume ls -q)$(rehearsal_left network ls -q)"
 build_images v3 t3 yes 500
 make_pkg v3 t3
-deploy 1 v3
+run 1 env DEPLOY_DIR="$D" DEPLOY_SKIP_REHEARSAL=1 bash "$WORK/pkg-v3/deploy.sh"
+check "DEPLOY_SKIP_REHEARSAL=1:不试跑" no "$(out_has '试跑')"
 check "首页 500 的版本:部署失败,提示怎么退" yes "$(out_has 'rollback.sh')"
 run 0 "${COMPOSE[@]}" run --rm --no-deps -T migrate revert app
 run 0 bash "$D/rollback.sh"

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # 一键部署。由 build.sh 打出的 <项目名>-deploy_<时间>.run 解包后自动调用,不用手动执行。首次部署和升级都是这一条。
 #
-# 检查 → 载入镜像(部署包旁边 images/ 下有的才载入,没有的沿用本机已有的)→ 升级时先备份一次数据库(原来的服务还在跑)
-# → 配置存进 DEPLOY_DIR/releases/<包名>/ 并装到 DEPLOY_DIR → 起数据库、把账号对齐到 .env
+# 检查 → 载入镜像(部署包旁边 images/ 下有的才载入,没有的沿用本机已有的)→ 升级时先备份一次数据库,有新迁移就在这份备份上
+# 试跑一遍(原来的服务还在跑,没通过就停在这里)→ 配置存进 DEPLOY_DIR/releases/<包名>/ 并装到 DEPLOY_DIR → 起数据库、把账号对齐到 .env
 # → up -d 并等全部健康检查通过、经网关请求一遍 → 装每日备份的定时任务、清掉多余的旧版本。
 # 数据(DEPLOY_DIR/data 下的 postgres / minio / nats / redis)不会被动。出问题退回上一版:DEPLOY_DIR/rollback.sh。
 # compose 项目名取 .env 的 COMPOSE_PROJECT_NAME:同一台服务器上多个项目各用各的名字、端口和目录。
 #
-# 环境变量:DEPLOY_DIR(部署目录,缺省取 .env)、DEPLOY_SKIP_BACKUP=1(升级前不备份库)、
-#           DEPLOY_REBUILD_SEARCH=1(强制回填 search 读模型)、DEPLOY_KEEP_RELEASES(留几版,缺省 3)
+# 环境变量:DEPLOY_DIR(部署目录,缺省取 .env)、DEPLOY_SKIP_BACKUP=1(升级前不备份库,也就不试跑迁移)、
+#           DEPLOY_SKIP_REHEARSAL=1(不试跑迁移)、DEPLOY_REBUILD_SEARCH=1(强制回填 search 读模型)、
+#           DEPLOY_KEEP_RELEASES(留几版,缺省 3)
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 umask 077
@@ -60,6 +61,46 @@ for f in ${image_files[@]+"${image_files[@]}"}; do
 done
 require_images "$PKG_DIR" "这次要传的 images/ 没传全,或者跳过了中间某次部署。在本机 ./scripts/prod/build.sh --all 重新导出,整个 update/ 传上来再执行"
 
+# ── 试跑迁移 ───────────────────────────────────────────
+# 在刚做的备份上把这一版的迁移先跑一遍:另起一套临时的 compose 项目(这一版的镜像、.env、建库脚本),自己的网络和数据卷,
+# 连不到现在的库,跑完就删。
+# 不直接先在现在的库里跑:迁移一条一条提交,断在半路,旧版就跑在半新半旧的结构上;全跑完到换上新程序之间,旧版也还在写。
+migrate_image() { release_images "$1" | grep "^$NAME-migrate:"; }   # $1=配置目录
+rehearse_migrations() ( # $1=备份目录。圆括号:在子 shell 里跑,换掉的目录、COMPOSE 不带出去
+  need_kb="$(pg_sql <<<"select pg_database_size(current_database()) / 1024 * 2 + 102400")" || exit 1   # 数据 + 日志,加一个空库
+  image="$(migrate_image "$PKG_DIR")" || exit 1
+  cd "$PKG_DIR" || exit 1
+  load_project
+  # 镜像名里有项目名,换了项目名要写死。运行参数不用 .env 里的(可能配了归档之类);内存不够时先杀它,别伤到正在跑的
+  cat >compose.rehearsal.yml <<EOF
+services:
+  migrate: { image: "$image" }
+  pg:
+    command: postgres -c fsync=off
+    restart: "no"
+    oom_score_adj: 1000
+    volumes: ["rehearsal:/var/lib/postgresql/data"]
+volumes: { rehearsal: {} }
+EOF
+  chmod -R a+rX scripts/initdb   # pg 容器要读
+  chmod a+x scripts/initdb/*.sh
+  mapfile -t files < <(compose_files)
+  COMPOSE=(docker compose -p "$NAME-rehearsal" "${files[@]}" -f compose.rehearsal.yml)
+  "${COMPOSE[@]}" down -v >/dev/null 2>&1   # 上次被强杀时留下的
+  trap '"${COMPOSE[@]}" down -v -t 1 >/dev/null 2>&1' EXIT
+  start_pg
+  free_kb="$("${COMPOSE[@]}" exec -T pg df -Pk /var/lib/postgresql/data </dev/null | awk 'NR == 2 { print $4 }')"
+  [ "$free_kb" -gt "$need_kb" ] || die "空间不够:要约 $((need_kb / 1024)) MB,docker 的数据盘只有 $((free_kb / 1024)) MB"
+  "${COMPOSE[@]}" exec -T pg sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" -T template0 "$POSTGRES_DB" \
+    && exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-privileges --exit-on-error' <"$1/db.dump" || die "备份恢复不到临时库里"
+  prepare_roles
+  "${COMPOSE[@]}" run --rm --no-deps -T migrate 2>&1 | sed 's/^/  /' || die "迁移报错"
+  echo "  ✓ 通过"
+)
+
+# 动手之前就停下。为多租户升级停掉的 app / idm 起回来
+give_up() { [ ! -e "$REBUILD_MARK" ] || "${COMPOSE[@]}" start app idm || true; die "$1"; }
+
 # ── 现有部署:留档 + 备份 ─────────────────────────────
 mkdir -p "$DEPLOY_DIR"
 # 目录里有明文 .env、私钥和全部数据:只给 root 进。bind mount 由 docker 守护进程解析,不受上级目录权限影响。
@@ -95,10 +136,14 @@ if [ -f docker-compose.prod.yml ] && [ -f .env ]; then
       stop_if_single_tenant
       new_dir="$(env_of BACKUP_DIR "$PKG_DIR/.env")"; new_keep="$(env_of BACKUP_KEEP "$PKG_DIR/.env")"
       BACKUP_DIR="${new_dir:-}" BACKUP_KEEP="${new_keep:-}" bash "$PKG_DIR/backup.sh" --dir "$DEPLOY_DIR" --db-only --tag before-deploy \
-        || {
-          [ ! -e "$REBUILD_MARK" ] || "${COMPOSE[@]}" start app idm || true   # 为多租户升级停掉的,起回来
-          die "备份失败,程序和配置都没改。修好再部署;确定不要这份备份就加 DEPLOY_SKIP_BACKUP=1"
-        }
+        || give_up "备份失败,程序和配置都没改。修好再部署;确定不要这份备份就加 DEPLOY_SKIP_BACKUP=1"
+      if [ "${DEPLOY_SKIP_REHEARSAL:-}" != 1 ] && [ "$(migrate_image .)" != "$(migrate_image "$PKG_DIR")" ]; then
+        step "在这份备份上试跑这一版的迁移"
+        backups="${new_dir:-$(env_of BACKUP_DIR)}"; backups="${backups:-/opt/$NAME-backup}"
+        rehearse_migrations "$(find "$backups" -mindepth 1 -maxdepth 1 -name '[0-9]*-before-deploy' | sort | tail -n 1)" \
+          || give_up "这一版的迁移没通过(上面是报错)。正在跑的旧版、它的数据库和配置都没动过。
+   修好迁移重新打包;看清楚了不是迁移的问题,加 DEPLOY_SKIP_REHEARSAL=1 跳过试跑"
+      fi
     fi
   fi
 fi

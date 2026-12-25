@@ -186,6 +186,9 @@ TRANSCODER_WORKERS=2
    有没有多租户新加的 owner / system 账号密码(老的 `.env.prod` 没有 → 本机 `init.sh --add-missing` 补)。
 2. 载入 `images/` 里有的镜像(没有的沿用服务器上已有的),核对这一版要用的镜像都在;缺了就停在这里,现有服务不动。
 3. 升级时**先备份一次数据库**(服务照常在跑;`DEPLOY_SKIP_BACKUP=1` 跳过)。备份失败就停下,什么都没改。
+   这一版有新迁移(migrate 镜像和现在的不一样)就接着**在这份备份上试跑一遍**:另起一个临时数据库,恢复备份、跑完迁移就删。
+   没通过就停下,正在跑的旧版、它的数据库和配置都没动过。试跑不停站,要占大约两倍数据库大小的磁盘;
+   `DEPLOY_SKIP_REHEARSAL=1` 跳过(没做备份也就不试跑)。
    从多租户之前的版本升级(idm 里有账号表、还没有成员关系表)会在这之前先停 app / idm,并在 `DEPLOY_DIR` 留标记
    `.pending-rebuild-search`(第 7 步用)。
 4. 把 compose(有[项目钩子](#项目钩子派生项目自己的服务镜像密钥)时连同 `compose.project.yml`)、`.env`、nginx 配置、密钥、超管账号文件、建库脚本存进 `DEPLOY_DIR/releases/<包名>/`,再装到 `DEPLOY_DIR`

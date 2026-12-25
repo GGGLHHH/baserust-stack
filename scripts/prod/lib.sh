@@ -49,6 +49,14 @@ project_services() {
 
 start_pg() {
   "${COMPOSE[@]}" up -d --wait --wait-timeout 120 pg || { "${COMPOSE[@]}" logs --tail=50 pg; die "数据库起不来"; }
+  # 空库第一次启动,镜像先起一个只听 unix socket 的临时实例跑建库脚本,健康检查那时就通了,随后它会重启。
+  # 等听 TCP 的真正那个,否则后面的 SQL 会撞上重启。
+  local _
+  for _ in $(seq 120); do
+    "${COMPOSE[@]}" exec -T pg pg_isready -q -h 127.0.0.1 </dev/null 2>/dev/null && return 0
+    sleep 1
+  done
+  "${COMPOSE[@]}" logs --tail=50 pg; die "数据库起不来"
 }
 
 # 以超级用户跑标准输入里的 SQL,每行一条结果,出错即停。$1=库名(缺省 POSTGRES_DB)
