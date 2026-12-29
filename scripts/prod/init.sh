@@ -5,8 +5,8 @@
 #   prod-secrets/seed.prod.toml     系统所有者 + 默认超管两个账号(各自随机密码,只在这里打印一次)
 #                                   系统所有者在后台任何列表里都看不到,只用来任免超管、看系统监控;日常管理用默认超管
 #
-#   ./scripts/prod/init.sh                         项目名 baserust,nginx 监听 80
-#   ./scripts/prod/init.sh --name shop --port 8080 --domain admin.example.com
+#   ./scripts/prod/init.sh                         项目名 baserust,nginx 监听 127.0.0.1:8080
+#   ./scripts/prod/init.sh --name shop --port 8081 --domain admin.example.com
 #   ./scripts/prod/init.sh --force                 覆盖已有的(⚠️ 换了密码 / 密钥,已部署的服务器要重新部署)
 #   ./scripts/prod/init.sh --add-missing           升级用:把模板里新加、.env.prod 还没有的配置项补进去
 #                                                  (CHANGE-ME 换成随机密码、随机值占位照样生成),已有的值一个都不动
@@ -15,9 +15,9 @@
 #
 #   --name    项目名:compose 项目名、服务器目录 /opt/<名字>/prod、部署包文件名都用它。
 #             同一台服务器部署多个项目时,项目名和端口都要不同。
-#   --port    服务器上 nginx 对外的端口(前面一般还有 1Panel / LB 负责 HTTPS 和域名)
+#   --port    服务器上 nginx 的端口,缺省 8080:80 / 443 留给同一台服务器上负责 HTTPS 和域名的外层代理(1Panel)
 #   --bind    nginx 端口绑在服务器的哪个地址。缺省 127.0.0.1:外层代理(1Panel)就在这台服务器上,公网连不到这个端口。
-#             外层代理在另一台机器 → 内网网卡地址;前面没有代理、直接对外 → 0.0.0.0(同时把 TRUSTED_PROXY_HOPS 设成 1)
+#             外层代理在另一台机器 → 内网网卡地址;前面没有代理、直接对外 → 0.0.0.0(同时把 TRUSTED_PROXY_HOPS 设成 1;要用 80 就加 --port 80)
 #   --domain  前端域名,写进 CORS 白名单(前后端同源时可不填)
 #
 # 项目钩子:派生项目有 deploy/prod/project.env.template 时,里面的配置项接在底座的后面写进 .env.prod
@@ -32,7 +32,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 die() { echo "❌ $*" >&2; exit 1; }
 
 NAME=baserust
-PORT=80
+PORT=8080
 BIND=127.0.0.1
 DOMAIN=
 FORCE=
@@ -195,6 +195,8 @@ if [ -n "$ADD_MISSING" ]; then
     case "$line" in
       *=CHANGE-ME*) lines+=("$key=$(rand 24)") ;;
       *=*'{{'*) expand_placeholders "${line#*=}" "$key" "$TEMPLATE"; lines+=("$key=$EXPANDED") ;;
+      # 没有这一行的部署跑在 compose 的兜底值 80 上,外层代理也指着它:不能补成模板的 8080
+      NGINX_PORT=*) lines+=("NGINX_PORT=80") ;;
       # 这两项的模板值会改变已经在跑的部署:绑回环,「nginx 直接对公网」「外层代理在另一台机器」的就断站;开限流,
       # TRUSTED_PROXY_HOPS 配小了的会所有人共用一个限流键。补成「和没有这一行时一样」,要不要改由人看过再定。
       NGINX_BIND=*) lines+=("NGINX_BIND="); review+=("NGINX_BIND") ;;

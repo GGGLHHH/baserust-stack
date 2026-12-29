@@ -23,8 +23,8 @@
 ### init.sh
 
 ```bash
-./scripts/prod/init.sh                                   # 项目名 baserust,nginx 端口 80
-./scripts/prod/init.sh --name shop --port 8080 --domain admin.example.com
+./scripts/prod/init.sh                                   # 项目名 baserust,nginx 端口 8080
+./scripts/prod/init.sh --name shop --port 8081 --domain admin.example.com
 ```
 
 - 生成的 `.env.prod`、`prod-secrets/`(JWT 密钥、系统所有者和默认超管账号)都在 `.gitignore` 里。**备份它们**:服务器上的数据备份不含这些,
@@ -38,6 +38,7 @@
 - **底座升级加了新配置项**(如多租户拆出的 `*_DB_OWNER_*` / `*_DB_SYSTEM_*` 数据库账号):`--add-missing`
   只把模板里有、`.env.prod` 里没有的键追加进去(`CHANGE-ME` 换成随机值),已有的密码一个不动;然后重新打包部署。
   会改变现有部署行为的两项(`NGINX_BIND`、`RATE_LIMIT_ENABLED`)按「和原来一样」补上,并提示你看一眼要不要改。
+  缺 `NGINX_PORT` 的补成 `80`(原来实际用的端口),不是现在的缺省 8080。
 - **换密钥**:`--rotate jwt`(JWT 密钥对,所有人要重新登录)、`--rotate db`(全部数据库账号,含超级用户)、
   `--rotate minio`(对象存储账号)。只换这一类,重新打包部署就生效,已有的数据和文件不受影响。
 
@@ -472,7 +473,7 @@ docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml logs
 
 ## HTTPS 和端口
 
-nginx 只服 HTTP。HTTPS 和域名由前面的 1Panel / LB 负责:把域名反代到 `http://127.0.0.1:<端口>`,
+nginx 只服 HTTP,缺省监听 `127.0.0.1:8080`(80 / 443 留给外层代理)。HTTPS 和域名由前面的 1Panel / LB 负责:把域名反代到 `http://127.0.0.1:<端口>`,
 网站配置里加 `client_max_body_size 50m;`(浏览器直传文件到 `/content/` 的上限;经 API 上传的,本项目的 nginx 放到 12 MB、后端单个文件收到 10 MB)。
 后端 cookie 带 `Secure`,**必须经 HTTPS 访问才能登录**。
 HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响应头(防嵌入、nosniff、CSP 等)nginx 已经加了。
@@ -483,7 +484,7 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 |---|---|---|
 | 1Panel / 反代和本项目在同一台服务器(`init.sh` 的缺省) | `127.0.0.1` | `2` |
 | 外层代理 / LB 在另一台机器 | 这台服务器的内网地址 | `2`(前面还有 CDN 就再加 1) |
-| 前面没有代理,nginx 直接对外 | `0.0.0.0`(要同时收 IPv6 就留空) | `1` |
+| 前面没有代理,nginx 直接对外(要用 80 就把 `NGINX_PORT` 改成 `80`) | `0.0.0.0`(要同时收 IPv6 就留空) | `1` |
 
 - **别靠主机防火墙挡这个端口**:ufw、firewalld(1Panel 的防火墙页管的就是它们)管不到 docker 发布的端口,只有云安全组和绑定地址有用。
 - 信任的层数配大了(或者端口能被绕过代理直连):客户端能伪造来源 IP,限流和审计 IP 都由对方说了算。

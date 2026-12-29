@@ -106,7 +106,7 @@ test-scripts:
     bash scripts/tests/run-all.sh
 
 # ── 生产部署(scripts/prod,说明见 scripts/prod/README.md)──
-# 一次性生成生产配置:just prod-init --name shop --port 8080
+# 一次性生成生产配置:just prod-init --name shop --port 8081
 prod-init *args:
     bash scripts/prod/init.sh {{args}}
 
