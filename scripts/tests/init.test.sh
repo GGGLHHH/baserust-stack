@@ -98,6 +98,7 @@ cat >"$T" <<'EOF'
 MEDIA_KEY_SECRET={{random_hex:64}}
 TRANSCODER_PASSWORD={{random:32}}
 MEDIA_AES_KEY={{random_base64:32}}
+MEDIA_BIND={{server_ip}}
 TRANSCODER_REDIS_URL=redis://:{{random:8}}@redis:6379/{{random_hex:1}}
 
 TRANSCODER_WORKERS=2
@@ -109,6 +110,7 @@ check "random:32 → 32 个字母数字" yes "$(matches '^[A-Za-z0-9]{32}$' "$(v
 check "random_base64:32 → 32 字节的 base64" 32 "$(val MEDIA_AES_KEY | openssl base64 -d -A | wc -c | tr -d ' ')"
 check "同一行几个占位各自生成" yes "$(matches '^redis://:[A-Za-z0-9]{8}@redis:6379/[0-9a-f]$' "$(val TRANSCODER_REDIS_URL)")"
 check "没有占位的值原样写" 2 "$(val TRANSCODER_WORKERS)"
+check "server_ip 原样留着,部署时在服务器上填" "{{server_ip}} no" "$(val MEDIA_BIND) $(grep -q '手填.*MEDIA_BIND' "$WORK/out" && echo yes || echo no)"
 check "注释原样带上" 1 "$(grep -c '^# 转码服务$' "$ENV_PROD")"
 check "CHANGE-ME 原样留着给人填,并提示" "CHANGE-ME yes" "$(val SMS_API_KEY) $(grep -q '手填.*SMS_API_KEY' "$WORK/out" && echo yes || echo no)"
 check "底座的配置项一个不少" "" "$(grep -oE '^[A-Z0-9_]+=' "$ENV_PROD" | sort | comm -23 "$WORK/base-keys" -)"

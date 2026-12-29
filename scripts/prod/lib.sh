@@ -51,6 +51,17 @@ project_services() {
 # 项目钩子 project-data 里列的数据目录(data/ 下的),每行「目录 不用备份的路径...」;没有这个文件时什么都不输出。
 project_data() { [ ! -f "$PROJECT_DATA" ] || sed -e 's/#.*//' -e 's/\r$//' "$PROJECT_DATA" | awk 'NF'; }
 
+# 把 $1(.env)里的 {{server_ip}} 换成这台服务器出网网卡的 IPv4 地址。要绑一个对外的地址、又不能绑 0.0.0.0 的服务用
+# (比如 53 端口:系统自带的 systemd-resolved 占着 127.0.0.53)。云主机的公网 IP 不在网卡上,填的是内网地址,公网流量由云平台转进来。
+fill_server_ip() {
+  local addr
+  grep -q '^[A-Za-z_].*{{server_ip}}' "$1" || return 0
+  addr="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -n 1)"
+  [ -n "$addr" ] || die "认不出这台服务器的网卡地址:在本机 .env.prod 里把 {{server_ip}} 换成它的 IPv4 地址,重新打包"
+  sed -i "/^#/!s/{{server_ip}}/$addr/g" "$1"
+  echo "  这台服务器的地址:$addr($(sed -n "s/^\([A-Za-z_][A-Za-z0-9_]*\)=.*$addr.*/\1/p" "$1" | tr '\n' ' ' | sed 's/ $//'))"
+}
+
 start_pg() {
   "${COMPOSE[@]}" up -d --wait --wait-timeout 120 pg || { "${COMPOSE[@]}" logs --tail=50 pg; die "数据库起不来"; }
   # 空库第一次启动,镜像先起一个只听 unix socket 的临时实例跑建库脚本,健康检查那时就通了,随后它会重启。

@@ -32,6 +32,7 @@ for f in "${RELEASE_FILES[@]}" "${TOOLS[@]}" keys/prod-ed25519.pem keys/prod-ed2
   [ -e "$f" ] || die "包不完整:缺 $f"
 done
 grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=.*CHANGE-ME' .env && die ".env 里还有 CHANGE-ME 没改(重新执行 init.sh 生成)"
+fill_server_ip .env
 # 多租户新加的数据库账号(owner 跑迁移 / system 跑后台任务)。老的 .env.prod 没有这几行。
 for k in APP_DB_OWNER_PASSWORD APP_DB_SYSTEM_PASSWORD CONTENT_DB_OWNER_PASSWORD CONTENT_DB_SYSTEM_PASSWORD \
          SEARCH_DB_OWNER_PASSWORD SEARCH_DB_SYSTEM_PASSWORD; do

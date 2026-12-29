@@ -95,6 +95,20 @@ check "留着的版本用到的项目镜像还在" "yes yes" "$(image_exists "$N
 check "清掉的版本用到的项目镜像一起删了" "no yes" "$(image_exists "$N-transcoder:t1") $(image_exists "$N-transcoder:t2")"
 check "第三方镜像不删" yes "$(image_exists "$N-cache:1.0")"
 
+echo "▶ lib.sh:服务器自己的地址"
+fill() { # $1=ip 命令的输出 $2=.env 的内容。输出填好的 .env,失败输出原因
+  printf '%s\n' "$2" >"$WORK/fill.env"
+  (. "$STACK/scripts/prod/lib.sh"; eval "ip() { echo '$1'; }"; fill_server_ip "$WORK/fill.env" >/dev/null 2>"$WORK/fill.err") || { grep -o '认不出' "$WORK/fill.err"; return 0; }
+  tr '\n' '|' <"$WORK/fill.env"
+}
+check "占位换成出网网卡的地址,注释不动" "# {{server_ip}} 说明|A=10.128.0.2|B=10.128.0.2:53|C=x|" \
+  "$(fill '1.1.1.1 via 10.128.0.1 dev ens4 src 10.128.0.2 uid 0' '# {{server_ip}} 说明
+A={{server_ip}}
+B={{server_ip}}:53
+C=x')"
+check "没有占位就不查,查不到也不报错" "A=1.2.3.4|" "$(fill '' 'A=1.2.3.4')"
+check "认不出地址时停下" 认不出 "$(fill '' 'A={{server_ip}}')"
+
 # ── build.sh ───────────────────────────────────────────
 # 底座的服务装作已经导出过(只构建项目镜像,不用等 Rust 编译):app / migrate / web 是假 tag,第三方是 compose 里的版本
 mkdir -p "$PROD_OUT/images"

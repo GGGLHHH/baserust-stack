@@ -83,7 +83,7 @@ seed_username_for() {
 #   {{random:N}}         N 个字母和数字(A-Z a-z 0-9),适合密码
 #   {{random_hex:N}}     N 个十六进制字符(0-9 a-f)
 #   {{random_base64:N}}  N 字节随机数据的 base64(标准字母表,带 = 补位),适合「32 字节密钥,base64 编码」这类
-# N 是 1–1024。别的 {{…}} 都算写错了,报错。
+# N 是 1–1024。{{server_ip}} 原样留着,部署时在服务器上填(见 lib.sh 的 fill_server_ip)。别的 {{…}} 都算写错了,报错。
 # 结果放在 EXPANDED 里(不用 $(...):里面 die 只退出子 shell,外面照样往下走)。
 expand_placeholders() { # $1=值 $2=键 $3=出自哪个模板(这两个报错用,缺省项目模板)
   local v="$1" kind n gen src="${3:-$PROJECT_TEMPLATE}"
@@ -101,7 +101,7 @@ expand_placeholders() { # $1=值 $2=键 $3=出自哪个模板(这两个报错用
     esac
     v="${v/"${BASH_REMATCH[0]}"/"$gen"}"
   done
-  case "$v" in *'{{'*|*'}}'*) die "$src 的 $2:占位写错了(要写成 {{random:32}} 这样):$1" ;; esac
+  case "${v//"{{server_ip}}"/}" in *'{{'*|*'}}'*) die "$src 的 $2:占位写错了(要写成 {{random:32}} 这样):$1" ;; esac
   EXPANDED="$v"
 }
 
