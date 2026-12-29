@@ -19,6 +19,7 @@ need_root_and_docker() {
 # 项目钩子:派生项目自己的 compose 叠加层(自己的服务、镜像,见 scripts/prod/README.md「项目钩子」)。底座没有这个文件;
 # 部署目录里有它,compose 命令就多叠一层。哪一版有、哪一版没有,随那一版的配置走(见 copy_release)。
 PROJECT_COMPOSE=compose.project.yml
+PROJECT_DATA=project-data
 
 # 某个配置目录的 compose 文件参数(-f …)。$1=目录(缺省当前目录;是当前目录时写相对路径)
 compose_files() {
@@ -46,6 +47,9 @@ project_services() {
   comm -13 <(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml config --services | sort) \
            <("${COMPOSE[@]}" config --services | sort)
 }
+
+# 项目钩子 project-data 里列的数据目录(data/ 下的),每行「目录 不用备份的路径...」;没有这个文件时什么都不输出。
+project_data() { [ ! -f "$PROJECT_DATA" ] || sed -e 's/#.*//' -e 's/\r$//' "$PROJECT_DATA" | awk 'NF'; }
 
 start_pg() {
   "${COMPOSE[@]}" up -d --wait --wait-timeout 120 pg || { "${COMPOSE[@]}" logs --tail=50 pg; die "数据库起不来"; }
@@ -81,7 +85,7 @@ RELEASES=releases
 KEEP_RELEASES="${DEPLOY_KEEP_RELEASES:-3}"   # 连当前这版在内留几版
 RELEASE_FILES=(docker-compose.prod.yml compose.web.yml nginx.conf VERSION .env seed.prod.toml)
 # 可有可无的(项目钩子):这一版有就带上,没有就删掉目标里的 —— 退回没有它的版本时,部署目录里不能留着新版本的那份。
-OPTIONAL_RELEASE_FILES=("$PROJECT_COMPOSE")
+OPTIONAL_RELEASE_FILES=("$PROJECT_COMPOSE" "$PROJECT_DATA")
 
 # 把一套配置从 $1 复制到 $2(部署包 → 版本目录、版本目录 → 部署目录)。
 copy_release() {
@@ -103,6 +107,7 @@ install_release() {
   copy_release "$RELEASES/$1" .
   echo "$1" >"$RELEASES/.current"
   mkdir -p data/postgres data/minio data/nats data/redis
+  project_data | while read -r dir _; do mkdir -p "data/$dir"; done
   # app / idm 容器以 uid 10001 运行:私钥和超管账号文件只给它读,公钥谁都能读。
   chown 10001:10001 keys/prod-ed25519.pem seed.prod.toml
   chmod 644 keys/prod-ed25519.pub.pem nginx.conf

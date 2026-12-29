@@ -6,7 +6,7 @@
 #
 # ⚠️ 会停掉 app / idm / web / nginx(还有项目钩子 compose.project.yml 加的服务)并保持停止(网站从这时起不可用),
 #    保证导出的是一致的数据。搬迁失败要回滚:照最后打印的命令 up -d。
-# 只导出库和 MinIO 文件:项目自己的服务另存在别处的数据(自己的数据卷 / 目录)不在里面,要自己搬。
+# 只导出库、MinIO 文件和项目钩子 project-data 里列的目录:项目自己的服务另存在别处的数据不在里面,要自己搬。
 # 产出:/opt/<项目名>-migrate/<项目名>-data.tar(数据库整库 + 各表行数 + MinIO 文件)。
 # 不导出 NATS:JetStream 里的事件都来自发件箱表,两边都只留 7 天;新服务器导入时清空 JetStream、让发件箱把这 7 天的
 # 重发一遍,「已发布、下游还没消费」的也就不会丢。
@@ -70,7 +70,19 @@ tar -C data -cf "$WORK/minio.tar" minio
 "${COMPOSE[@]}" start minio
 echo "  $(du -h "$WORK/minio.tar" | cut -f1)"
 
-(cd "$WORK" && sha256sum db.dump counts.txt minio.tar >SHA256SUMS)
+sums=(db.dump counts.txt minio.tar)
+# 用着它们的项目服务上面已经停了
+if [ -f project-data ]; then
+  while read -r dir skip; do
+    [ -d "data/$dir" ] || continue
+    step "导出 data/$dir"
+    excludes=(); for path in $skip; do excludes+=("--exclude=./$path"); done
+    tar -C "data/$dir" ${excludes[@]+"${excludes[@]}"} -czf "$WORK/$dir.tar.gz" .
+    sums+=("$dir.tar.gz")
+  done < <(sed -e 's/#.*//' -e 's/\r$//' project-data | awk 'NF')
+fi
+
+(cd "$WORK" && sha256sum "${sums[@]}" >SHA256SUMS)
 cp VERSION "$WORK/VERSION" 2>/dev/null || true
 date '+%Y-%m-%d %H:%M:%S %z' > "$WORK/exported_at"
 tar -C "$WORK" -cf "$OUT.tmp" .

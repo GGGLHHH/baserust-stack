@@ -115,6 +115,9 @@ unpack() { # 把 $PROD_OUT 里的 .run 解到 $WORK/pkg,输出包目录
 }
 
 echo "▶ build.sh:有项目钩子"
+printf 'postgres logs\n' >"$H/project-data"
+check "project-data 不能用底座自己的目录名" "1 yes" "$(build transcoder && echo 0 || echo 1) $(grep -q 'postgres 是底座自己的' "$WORK/out.txt" && echo yes || echo no)"
+printf '# 说明\nmedia cache\n' >"$H/project-data"
 build_ok transcoder "$N-cache"
 tag="$(cut -d' ' -f1 "$PROD_OUT/images/$N-transcoder.id")"; tag="${tag##*:}"
 check "项目镜像的 tag 是镜像 ID 的前 12 位" yes "$([[ "$tag" =~ ^[0-9a-f]{12}$ ]] && echo yes || echo no)"
@@ -124,6 +127,7 @@ check "要上传的 update/ 里也有" "yes yes" "$(exists "$PROD_OUT/update/ima
 check "导出的是那个 tag" yes "$(grep -q "$N-transcoder:$tag" <<<"$(gzip -dc "$PROD_OUT/images/$N-transcoder.tar.gz" | tar -xO manifest.json)" && echo yes || echo no)"
 P="$(unpack)"
 check "compose.project.yml 进了部署包" yes "$(exists "$P/compose.project.yml")"
+check "project-data 进了部署包" same "$(cmp -s "$H/project-data" "$P/project-data" && echo same)"
 check "包里的项目镜像写成这一版的 tag" "yes no" "$(has "transcoder:$tag\$" "$P/compose.project.yml") $(has 'TRANSCODER_IMAGE_TAG' "$P/compose.project.yml")"
 check "底座镜像沿用上次导出的 tag" yes "$(has '-app:app0000000000$' "$P/docker-compose.prod.yml")"
 check "VERSION 里有项目镜像" "yes yes" "$(has "^image transcoder: $N-transcoder:$tag " "$P/VERSION") $(has "^image $N-cache: $N-cache:1.0 " "$P/VERSION")"

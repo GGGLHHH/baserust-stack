@@ -23,21 +23,22 @@
 ### init.sh
 
 ```bash
-./scripts/prod/init.sh                                   # 项目名 baserust,nginx 端口 80
-./scripts/prod/init.sh --name shop --port 8080 --domain admin.example.com
+./scripts/prod/init.sh                                   # 项目名 baserust,nginx 端口 8080
+./scripts/prod/init.sh --name shop --port 8081 --domain admin.example.com
 ```
 
 - 生成的 `.env.prod`、`prod-secrets/`(JWT 密钥、系统所有者和默认超管账号)都在 `.gitignore` 里。**备份它们**:服务器上的数据备份不含这些,
   包里的密码和密钥都从这里来,丢了只能 `--force` 全部换一遍(数据不受影响,所有人要重新登录)。
 - **`--bind`**:nginx 端口绑在服务器的哪个地址,缺省 `127.0.0.1`(1Panel 就在同一台服务器上的装法),见下面「HTTPS 和端口」。
 - 模板是 `baserust/.env.prod`,每个 `CHANGE-ME` 换成随机值;MinIO 的 root 账号和 app 用的 S3 凭据自动设成同一对。
-  格式有要求的密钥在模板里写成占位(如运维主密钥 `OPS_SECRET_KEY={{random_base64:32}}`,写法同下面「项目钩子」),同样生成随机值。
+  格式有要求的密钥在模板里写成占位(写法同下面「项目钩子」),同样生成随机值。
 - 要改配置就改 `.env.prod`,重新打包部署。**不要在服务器上直接改 `.env`**:每次部署都会被包里的覆盖。
 - 同一台服务器部署多个项目:项目名、端口各不相同即可(compose 项目名、目录、容器名、自家镜像名都按项目名区分)。
 - 已经有 `.env.prod` 时会拒绝覆盖;`--force` 重新生成全部密码和密钥(已部署的服务器要重新部署)。
 - **底座升级加了新配置项**(如多租户拆出的 `*_DB_OWNER_*` / `*_DB_SYSTEM_*` 数据库账号):`--add-missing`
   只把模板里有、`.env.prod` 里没有的键追加进去(`CHANGE-ME` 换成随机值),已有的密码一个不动;然后重新打包部署。
   会改变现有部署行为的两项(`NGINX_BIND`、`RATE_LIMIT_ENABLED`)按「和原来一样」补上,并提示你看一眼要不要改。
+  缺 `NGINX_PORT` 的补成 `80`(原来实际用的端口),不是现在的缺省 8080。
 - **换密钥**:`--rotate jwt`(JWT 密钥对,所有人要重新登录)、`--rotate db`(全部数据库账号,含超级用户)、
   `--rotate minio`(对象存储账号)。只换这一类,重新打包部署就生效,已有的数据和文件不受影响。
 
@@ -75,6 +76,7 @@
 |---|---|---|
 | `compose.project.yml` | build.sh 放进部署包,服务器上的全部脚本 | compose 叠加层,叠在 `docker-compose.prod.yml` + `compose.web.yml` 之上:加服务,也可以改底座的服务(加环境变量、依赖)。随版本走 |
 | `project-images` | build.sh | 项目自己构建的镜像:和 app / web 一样构建、打 tag、导出,只导出有变化的 |
+| `project-data` | build.sh 放进部署包,backup / restore / migrate-export | 项目服务把数据存在 `data/` 下时,一行一个目录:「目录 不用备份的路径...」(如 `search logs cache`)。备份、恢复、换服务器都带上它,恢复前的那份留在 `data/<目录>.before-restore`。随版本走 |
 | `project.env.template` | init.sh(build.sh 核对) | 项目自己的配置项和密钥:生成 `.env.prod` 时接在底座的后面,值可以写随机值占位 |
 
 这几个文件只在项目里有,同步底座时不会冲突。
@@ -138,7 +140,8 @@ TRANSCODER_WORKERS=2
 - 恢复(`restore.sh`)和迁移导出(`migrate-export.sh`)会把它**新加的**服务和 app / idm 一起停掉(它们可能也在写库、写文件),之后一起起来。
 - 清理旧版本时,以 `<项目名>-` 开头的项目镜像和底座的自家镜像一样按版本清;第三方镜像不删。
 - **底座管不到、要项目自己负责的**:
-  - 项目服务自己存的数据(自己的数据卷、`data/` 下新加的目录):备份、恢复、迁移只管 postgres 和 MinIO。能放进库和 MinIO 的就放进去。
+  - 项目服务自己存的数据:能放进库和 MinIO 的就放进去;要自己的目录就放在 `data/` 下,写进 `project-data`。自己的数据卷不在备份、恢复、迁移里。
+    备份时服务不停,直接复制文件:它得经得起断电(写到一半的文件下次启动能自己处理)。
   - 健康检查:`up --wait` 等有 healthcheck 的变健康,没有的只等到 running;经网关的检查只走底座的三个地址。给项目服务写上 healthcheck。
   - 单文件挂载的配置文件:内容变了 compose 看不出来、不会重建容器(底座的 nginx.conf、密钥是部署脚本特地处理的)。
     项目服务的配置走环境变量,或者打进镜像。
@@ -472,7 +475,7 @@ docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml logs
 
 ## HTTPS 和端口
 
-nginx 只服 HTTP。HTTPS 和域名由前面的 1Panel / LB 负责:把域名反代到 `http://127.0.0.1:<端口>`,
+nginx 只服 HTTP,缺省监听 `127.0.0.1:8080`(80 / 443 留给外层代理)。HTTPS 和域名由前面的 1Panel / LB 负责:把域名反代到 `http://127.0.0.1:<端口>`,
 网站配置里加 `client_max_body_size 50m;`(浏览器直传文件到 `/content/` 的上限;经 API 上传的,本项目的 nginx 放到 12 MB、后端单个文件收到 10 MB)。
 后端 cookie 带 `Secure`,**必须经 HTTPS 访问才能登录**。
 HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响应头(防嵌入、nosniff、CSP 等)nginx 已经加了。
@@ -483,7 +486,7 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 |---|---|---|
 | 1Panel / 反代和本项目在同一台服务器(`init.sh` 的缺省) | `127.0.0.1` | `2` |
 | 外层代理 / LB 在另一台机器 | 这台服务器的内网地址 | `2`(前面还有 CDN 就再加 1) |
-| 前面没有代理,nginx 直接对外 | `0.0.0.0`(要同时收 IPv6 就留空) | `1` |
+| 前面没有代理,nginx 直接对外(要用 80 就把 `NGINX_PORT` 改成 `80`) | `0.0.0.0`(要同时收 IPv6 就留空) | `1` |
 
 - **别靠主机防火墙挡这个端口**:ufw、firewalld(1Panel 的防火墙页管的就是它们)管不到 docker 发布的端口,只有云安全组和绑定地址有用。
 - 信任的层数配大了(或者端口能被绕过代理直连):客户端能伪造来源 IP,限流和审计 IP 都由对方说了算。
