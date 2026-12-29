@@ -43,7 +43,8 @@ export ENV_PROD="$tmp/.env.prod" PROD_SECRETS="$tmp/secrets"
 bash scripts/prod/init.sh --name citest --port 18080 >/dev/null
 mkdir "$tmp/pkg"
 cp baserust/docker-compose.prod.yml deploy/prod/compose.web.yml "$tmp/pkg/"
-cp "$ENV_PROD" "$tmp/pkg/.env"
+# 项目里要人手填的(CHANGE-ME)填一个当地址、名字、密码都说得过去的值
+sed 's/=CHANGE-ME$/=127.0.0.1/' "$ENV_PROD" >"$tmp/pkg/.env"
 pkg="$(cd "$tmp/pkg" && { pwd -W 2>/dev/null || pwd; })"
 files=(-f "$pkg/docker-compose.prod.yml" -f "$pkg/compose.web.yml")
 # 项目钩子(见 scripts/prod/README.md「项目钩子」):有就一起解析,.env 里也已经有 project.env.template 的配置项

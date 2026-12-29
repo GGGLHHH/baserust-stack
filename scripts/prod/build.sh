@@ -20,6 +20,7 @@
 # 项目钩子(派生项目自己的服务、镜像,底座里没有;见 scripts/prod/README.md「项目钩子」),在 deploy/prod/ 下:
 #   compose.project.yml   进部署包,叠在两份 compose 之上;里面自家镜像的 tag 占位照样换成这一版的,第三方镜像一起导出
 #   project-images        项目自己构建的镜像,每行「服务名 Dockerfile 构建上下文 [target]」,和自家镜像一样构建、打 tag、导出
+#   project-data          项目服务存在 data/ 下的目录,每行「目录 不用备份的路径...」,进部署包,备份、恢复、换服务器都带上
 #   PROJECT_HOOKS_DIR=<目录>   换个地方找这几个文件(测试用)
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -51,6 +52,12 @@ tag_var() { echo "$(tr 'a-z-' 'A-Z_' <<<"$1")_IMAGE_TAG"; }
 HOOKS="${PROJECT_HOOKS_DIR:-deploy/prod}"
 COMPOSE_PROJECT="$HOOKS/compose.project.yml"
 PROJECT_IMAGES="$HOOKS/project-images"
+if [ -f "$HOOKS/project-data" ]; then
+  while read -r dir _; do
+    [[ "$dir" =~ ^[a-z][a-z0-9-]*$ ]] || die "$HOOKS/project-data:目录名只能用小写字母、数字和横线,且以字母开头:$dir"
+    case "$dir" in postgres|minio|nats|redis|db) die "$HOOKS/project-data:$dir 是底座自己的,换个名字" ;; esac
+  done < <(sed -e 's/#.*//' -e 's/\r$//' "$HOOKS/project-data" | awk 'NF')
+fi
 if [ -f "$PROJECT_IMAGES" ]; then
   [ -f "$COMPOSE_PROJECT" ] || die "有 $PROJECT_IMAGES,却没有 $COMPOSE_PROJECT:项目镜像要在那里面用上"
   n=0
@@ -317,6 +324,7 @@ done
 # 注释以外还有 _IMAGE_TAG 或 :latest,就是 compose 里的写法变了、上面没换到
 if (cd "$PKG" && grep -vhE '^ *#' "${PKG_COMPOSE[@]##*/}") | grep -E '_IMAGE_TAG|:latest'; then die "compose 里有没换成固定版本的镜像(见上)"; fi
 cp deploy/nginx.conf "$PKG/nginx.conf"
+[ ! -f "$HOOKS/project-data" ] || cp "$HOOKS/project-data" "$PKG/project-data"
 cp "$ENV_PROD" "$PKG/.env"
 cp "$SECRETS/keys/prod-ed25519.pem" "$SECRETS/keys/prod-ed25519.pub.pem" "$PKG/keys/"
 cp "$SECRETS/seed.prod.toml" "$PKG/seed.prod.toml"

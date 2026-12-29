@@ -14,7 +14,8 @@
 #   4. 备份:在线、没变的文件和上一份共用、按份数清理、失败不留半成品也不动旧备份
 #   5. 恢复:库、文件回到备份那一刻,JetStream 清空、最近 7 天的事件重发;损坏的备份被拒、现有数据不动
 #   6. 缺镜像的包、迁移在真数据上报错的包在动手之前被拒;起不来的版本部署失败并能退回
-#   7. 项目钩子:compose.project.yml 加的服务和镜像、project.env.template 的密钥随部署起来;回滚到没有它的版本时服务撤掉
+#   7. 项目钩子:compose.project.yml 加的服务和镜像、project.env.template 的密钥随部署起来;回滚到没有它的版本时服务撤掉;
+#      project-data 里的目录跟着备份、恢复
 #   8. 旧服务器导出 → 导入(migrate-export.sh / migrate-import.sh),项目服务一起停、一起起
 set -euo pipefail
 
@@ -153,7 +154,7 @@ make_pkg() { # $1=版本号 $2=镜像 tag $3=项目镜像的 tag(给了就带上
   cp -R "$STACK/baserust/scripts/initdb" "$p/scripts/initdb"
   cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$p/"
   printf 'package: %s\nstack: %s\n' "$1" "$1" >"$p/VERSION"
-  if [ -n "${3:-}" ]; then sed "s/\${TRANSCODER_IMAGE_TAG:-latest}/$3/" "$HOOKS/compose.project.yml" >"$p/compose.project.yml"; fi
+  if [ -n "${3:-}" ]; then sed "s/\${TRANSCODER_IMAGE_TAG:-latest}/$3/" "$HOOKS/compose.project.yml" >"$p/compose.project.yml"; cp "$HOOKS/project-data" "$p/"; fi
 }
 deploy() { run "$1" env DEPLOY_DIR="$D" bash "$WORK/pkg-$2/deploy.sh"; }
 
@@ -329,9 +330,12 @@ services:
     restart: unless-stopped
     environment:
       MEDIA_KEY_SECRET: ${MEDIA_KEY_SECRET:?}
+    volumes:
+      - ./data/media:/media
     depends_on:
       pg: { condition: service_healthy }
 EOF
+printf '# 转码服务的数据\nmedia cache tmp/part\n' >"$HOOKS/project-data"
 (cd "$STACK" && bash scripts/prod/init.sh --add-missing >"$WORK/out")
 check "init.sh --add-missing 补上项目的密钥" yes "$(out_has '补上了 1 项:MEDIA_KEY_SECRET')"
 docker build -q -t "$N-transcoder:t4" - >/dev/null <<EOF
@@ -351,6 +355,18 @@ check "退回没有它的版本:部署目录里的 compose.project.yml 删掉了
 check "退回之后底座的服务照常" "v1 v1" "$(running)"
 run 0 bash "$D/rollback.sh" v4
 check "指名回到 v4:项目服务回来了" running "$(svc_state transcoder)"
+media() { cat "$D/data/media/$1" 2>/dev/null || echo missing; }
+mkdir -p "$D/data/media/cache" "$D/data/media/tmp/part"
+echo one >"$D/data/media/a.txt"; echo x >"$D/data/media/cache/c"; echo x >"$D/data/media/tmp/part/p"
+run 0 bash "$D/backup.sh"
+media_backup="$BK/$(last_backup "$DAILY")"
+check "项目的数据目录也备份了,不用备份的不在里面" "./ ./a.txt ./tmp/" "$(tar -tzf "$media_backup/media.tar.gz" | sort | tr '\n' ' ' | sed 's/ $//')"
+echo two >"$D/data/media/a.txt"; echo late >"$D/data/media/late.txt"
+run 0 bash "$D/restore.sh" "$media_backup" --yes --db-only
+check "只恢复库时不动它" "two late" "$(media a.txt) $(media late.txt)"
+run 0 bash "$D/restore.sh" "$media_backup" --yes --files-only
+check "跟着文件一起恢复,恢复前的留着" "one missing two" "$(media a.txt) $(media late.txt) $(cat "$D/data/media.before-restore/a.txt")"
+check "恢复之后项目服务在跑,看到的是恢复出来的" "running one" "$(svc_state transcoder) $(docker exec "$(docker ps -q --filter "label=com.docker.compose.project=$N" --filter label=com.docker.compose.service=transcoder)" cat /media/a.txt)"
 
 echo "▶ 8. 换服务器:导出 → 导入"
 cp "$STACK"/scripts/prod/migrate-*.sh "$WORK/"
@@ -360,9 +376,11 @@ mv "$WORK/migrate/$N-data.tar" "$WORK/"
 run 0 "${COMPOSE[@]}" up -d --wait --wait-timeout 180
 sql "truncate app.widgets" >/dev/null
 mc 'mc rm -q l/content/keep.txt >/dev/null'
+echo three >"$D/data/media/a.txt"
 run 0 bash "$WORK/migrate-import.sh" "$D"
 check "导入后数据回来了" "2 hello v1 v1" "$(sql 'select count(*) from app.widgets') $(get keep.txt) $(running)"
 check "导入后项目服务也起来了" running "$(svc_state transcoder)"
+check "项目的数据目录也搬过来了" one "$(media a.txt)"
 
 echo
 if [ "$fails" -gt 0 ]; then echo "❌ $fails 项不通过"; exit 1; fi

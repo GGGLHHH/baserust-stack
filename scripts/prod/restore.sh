@@ -2,15 +2,15 @@
 # 从备份恢复(backup.sh 的备份目录,或 migrate-export.sh 导出的数据包解开后的目录)。在部署目录里执行。
 #
 #   bash restore.sh --list                  列出本机的备份
-#   bash restore.sh <备份目录>               库 + 文件(备份里没有文件就只恢复库)
+#   bash restore.sh <备份目录>               库 + 文件 + 项目数据(备份里没有的就不动)
 #   bash restore.sh <备份目录> --db-only     只恢复库
-#   bash restore.sh <备份目录> --files-only  只恢复文件
+#   bash restore.sh <备份目录> --files-only  只恢复文件和项目数据
 #   --yes                                   不问,直接做(脚本里用)
 #   --release <版本名>                       换数据的同时把程序换成 releases/ 下的那一版(rollback.sh --restore 用)
 #
 # 顺序:校验备份 → 恢复到一个临时库、逐表核对行数,文件复制到临时目录(这时服务还在跑,任何一步不对都停下,现有数据没动)
 # → 停 app 等 → 换上恢复出来的库和文件 → 清空 JetStream、让发件箱重发 → 启动、等健康检查、经网关请求一遍。
-# 原来的库改名成 <库名>_before_restore、原来的文件留在 data/minio.before-restore,确认没问题后自己删(最后会打印命令)。
+# 原来的库改名成 <库名>_before_restore、原来的文件留在 data/minio.before-restore(项目钩子 project-data 里的目录同样是 data/<目录>.before-restore),确认没问题后自己删(最后会打印命令)。
 # 备份比现在的程序旧:启动时会自动跑迁移补上。备份比程序新:启动会失败,先部署备份时的那一版(备份里的 VERSION)。
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
@@ -55,6 +55,11 @@ if [ -n "$FILES" ] && [ ! -e "$FILES_SRC" ]; then
   FILES=
 fi
 [ -n "$DB$FILES" ] || die "--db-only 和 --files-only 不能一起用"
+# 项目钩子 project-data 里的目录跟着文件走
+DATA_DIRS=()
+if [ -n "$FILES" ]; then
+  while read -r dir _; do [ ! -f "$SRC/$dir.tar.gz" ] || DATA_DIRS+=("$dir"); done < <(project_data)
+fi
 
 # ── 校验备份 ───────────────────────────────────────────
 step "校验 $SRC"
@@ -76,6 +81,7 @@ echo "  ✓ 完整"
 
 echo
 what=数据库和文件; [ -n "$DB" ] || what=文件; [ -n "$FILES" ] || what=数据库
+[ "${#DATA_DIRS[@]}" -eq 0 ] || what="$what(含 ${DATA_DIRS[*]})"
 echo "  要把 $NAME($PWD)的$what换成这份备份,备份之后产生的数据会从网站上消失(原来的另存一份)。"
 if [ -z "$YES" ]; then
   read -r -p "  确认就输入项目名 $NAME: " answer || true
@@ -89,7 +95,7 @@ NEW_DB="${PGD}_restoring"; OLD_DB="${PGD}_before_restore"
 NEW_FILES=data/minio.restoring; OLD_FILES=data/minio.before-restore
 drop_db() { echo "set client_min_messages = warning; select format('drop database if exists %I with (force)', '$1') \\gexec" | pg_sql postgres; }
 rename_db() { echo "select format('alter database %I rename to %I', '$1', '$2') \\gexec" | pg_sql postgres; }
-cleanup() { rm -rf "$NEW_FILES" "${WORK:-}"; [ -z "$DB" ] || drop_db "$NEW_DB" >/dev/null 2>&1 || true; }
+cleanup() { rm -rf "$NEW_FILES" data/*.restoring "${WORK:-}"; [ -z "$DB" ] || drop_db "$NEW_DB" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
 
 if [ -n "$DB" ]; then
@@ -116,6 +122,11 @@ if [ -n "$FILES" ]; then
   fi
   echo "  ✓ $(find "$NEW_FILES" -type f | wc -l) 个文件"
 fi
+for dir in ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}; do
+  rm -rf "data/$dir.restoring"
+  mkdir "data/$dir.restoring"
+  tar -C "data/$dir.restoring" -xzf "$SRC/$dir.tar.gz" || die "$dir.tar.gz 解不开,现有数据没动"
+done
 
 # ── 换上去 ─────────────────────────────────────────────
 step "停 nginx / web / app / idm$(project_services | sed 's#^# / #' | tr -d '\n'),换上恢复出来的数据"
@@ -138,6 +149,12 @@ if [ -n "$FILES" ]; then
   mv data/minio "$OLD_FILES"
   mv "$NEW_FILES" data/minio
 fi
+# 用着它们的项目服务上面已经停了
+for dir in ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}; do
+  rm -rf "data/$dir.before-restore"
+  [ ! -d "data/$dir" ] || mv "data/$dir" "data/$dir.before-restore"
+  mv "data/$dir.restoring" "data/$dir"
+done
 rm -rf "${WORK:-}"
 
 if [ -n "$RELEASE" ]; then
@@ -158,3 +175,4 @@ echo "✅ 恢复完成"
 echo "  现在登录后台看一眼数据、打开一个文件。确认没问题后删掉恢复前的旧数据:"
 [ -z "$DB" ] || echo "    $COMPOSE_HINT exec -T pg sh -c 'dropdb -U \"\$POSTGRES_USER\" $OLD_DB'"
 [ -z "$FILES" ] || echo "    rm -rf $PWD/$OLD_FILES"
+for dir in ${DATA_DIRS[@]+"${DATA_DIRS[@]}"}; do echo "    rm -rf $PWD/data/$dir.before-restore"; done

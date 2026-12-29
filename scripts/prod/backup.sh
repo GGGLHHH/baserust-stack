@@ -12,7 +12,8 @@
 #   counts.txt    同一个快照里各表的行数,恢复后逐表核对
 #   minio/        MinIO 的数据目录。没变的文件和上一份备份是同一份(硬链接),只有新增的占空间;每份都能单独恢复、单独删
 #   minio.list    文件清单(大小 + 路径)
-#   SHA256SUMS    前两个文件和清单的校验和
+#   <目录>.tar.gz 项目钩子 project-data 里列的数据目录(没有这个钩子就没有)
+#   SHA256SUMS    上面除 minio/ 以外各文件的校验和
 #   VERSION       备份时跑的是哪一版
 # 先写进 .partial-* 再改名:看得到的备份目录都是完整的。失败时退出码非零、删掉半成品、已有的备份一份都不动;
 # 只有这次成功了才清理多出来的旧备份。
@@ -142,9 +143,27 @@ if [ -z "$DB_ONLY" ]; then
   echo "  $(wc -l <"$PARTIAL/minio.list") 个文件,$(du -sh "$PARTIAL/minio" | cut -f1)"
 fi
 
-cp VERSION "$PARTIAL/VERSION" 2>/dev/null || true
 sums=(db.dump counts.txt)
 [ -n "$DB_ONLY" ] || sums+=(minio.list)
+if [ -z "$DB_ONLY" ]; then
+  while read -r dir skip; do
+    [ -d "data/$dir" ] || continue
+    step "复制 data/$dir"
+    excludes=(); for path in $skip; do excludes+=("--exclude=./$path"); done
+    # tar 返回 1 = 读的时候文件正好在变,重来
+    for i in 1 2 3 4 5; do
+      rc=0
+      tar -C "data/$dir" ${excludes[@]+"${excludes[@]}"} -czf "$PARTIAL/$dir.tar.gz" . || rc=$?
+      [ "$rc" -eq 1 ] && [ "$i" -lt 5 ] || break
+      sleep 1
+    done
+    [ "$rc" -eq 0 ] || die "复制 data/$dir 失败"
+    echo "  $(du -h "$PARTIAL/$dir.tar.gz" | cut -f1)"
+    sums+=("$dir.tar.gz")
+  done < <(project_data)
+fi
+
+cp VERSION "$PARTIAL/VERSION" 2>/dev/null || true
 (cd "$PARTIAL" && sha256sum "${sums[@]}" >SHA256SUMS)
 sync "$PARTIAL/db.dump" "$PARTIAL/SHA256SUMS"
 mv "$PARTIAL" "$DEST/$STAMP"

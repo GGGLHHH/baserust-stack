@@ -24,7 +24,7 @@
 # (--add-missing 时只补缺的)。每行「键=值」,值里可以写随机值占位(见下面的 expand_placeholders):
 #   MEDIA_KEY_SECRET={{random_hex:64}}
 # 写成 CHANGE-ME 的原样留着,要人手填(填好之前 build.sh 不打包)。PROJECT_HOOKS_DIR=<目录> 换个地方找它(测试用)。
-# 底座模板(baserust/.env.prod)也用同样的占位,给「不是随便一串密码」的密钥(如 OPS_SECRET_KEY={{random_base64:32}});
+# 底座模板(baserust/.env.prod)也用同样的占位,给「不是随便一串密码」的密钥;
 # 底座模板里的 CHANGE-ME 则一律换成随机密码。
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
