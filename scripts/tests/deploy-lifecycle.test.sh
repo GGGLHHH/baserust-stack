@@ -8,7 +8,8 @@
 # 桩的版本号从 /health 和首页能读出来,用来确认「现在跑的是哪一版」。容器、网络、镜像都带 brslc<进程号> 前缀,结束时(含失败)删掉。
 #
 # 覆盖:
-#   1. 没有版本目录的老部署(:latest 镜像、.env 里没有 NGINX_BIND)升级:现状存成一版、先备份库、端口绑定不变、能退回去
+#   1. 没有版本目录的老部署(:latest 镜像、.env 里没有 NGINX_BIND)升级:现状存成一版、先备份库、端口绑定不变、能退回去;
+#      数据库容器不重建(部署脚本不改它的运行参数)
 #   2. 带迁移的升级:直接回滚会被拦下并给出 revert 命令;照着做能退;也能连库一起退回升级前的备份
 #   3. 换了数据库密码和 JWT 密钥的升级:密码真的生效(含超级用户),挂载密钥的容器重建
 #   4. 备份:在线、没变的文件和上一份共用、按份数清理、失败不留半成品也不动旧备份
@@ -188,9 +189,11 @@ sql "insert into app.widgets values (1, 'a'), (2, 'b');
      insert into app.outbox (published_at) values (now() - interval '30 days'), (now() - interval '2 days'), (now())" >/dev/null
 put keep.txt hello
 sed -i '/^NGINX_BIND=/d' "$ENV_PROD"
+pg_before="$(cid pg)"
 make_pkg v1 t1
 deploy 0 v1
 check "跑的是 v1" "v1 v1" "$(running)"
+check "数据库容器还是原来那个" "$pg_before" "$(cid pg)"
 check "升级前自动备份了库" 1 "$(backups "$BEFORE" | wc -l)"
 check "没有 NGINX_BIND 时保持绑所有网卡(没指定地址)" "" "$(docker inspect -f '{{(index (index .HostConfig.PortBindings "80/tcp") 0).HostIp}}' "$(cid nginx)")"
 check "提示端口和代理层数的风险" yes "$(out_has 'NGINX_BIND=127.0.0.1')"

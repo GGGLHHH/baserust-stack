@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 跑 scripts/tests/ 下的全部脚本测试,外加 baserust 的建库脚本测试。CI 和本机 just test-scripts 都用它。
+# 跑 scripts/tests/ 下的全部脚本测试,外加 baserust 的建库、迁移脚本测试。CI 和本机 just test-scripts 都用它。
 #   bash scripts/tests/run-all.sh          要 docker、just;Git Bash 也行
 # 自己起一个 postgres 容器,结束时(含失败)按 ID 删掉,不碰别的容器。
 # deploy-lifecycle.test.sh 要 root 和 Linux 的文件系统:Linux 上不是 root 就用 sudo;Windows / macOS 上跳过并说明。
@@ -22,6 +22,8 @@ in_pg_image() {
 
 echo "═══ baserust/scripts/tests/tenancy-roles.test.sh"
 in_pg_image baserust/scripts/tests/tenancy-roles.test.sh
+echo "═══ baserust/scripts/tests/migrate-memory.test.sh"
+bash baserust/scripts/tests/migrate-memory.test.sh
 echo "═══ deploy-rebuild-search.test.sh"
 in_pg_image scripts/tests/deploy-rebuild-search.test.sh
 echo "═══ db-ensure-roles.test.sh"

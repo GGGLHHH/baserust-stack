@@ -525,12 +525,34 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 ## 资源
 
 每个常驻容器有内存上限(`APP_MEM_LIMIT` 等,缺省值见 `baserust/docker-compose.prod.yml`,项目可以在 `compose.project.yml` 里收紧;合计给数据库和系统留出余量),某个服务内存失控时被杀的是它自己,不是数据库;
-pg 缺省不设上限。数据量上来、机器内存富余时在 `.env.prod` 里调 `PG_SHARED_BUFFERS`(一般给内存的 1/4,同时把 `PG_SHM_SIZE` 调到比它大)、
-`PG_EFFECTIVE_CACHE_SIZE`;别的参数用 `PG_EXTRA_ARGS`。超过 1 秒的 SQL 记在 pg 的日志里(`PG_LOG_MIN_DURATION`)。
+pg 缺省不设上限。超过 1 秒的 SQL 记在 pg 的日志里(`PG_LOG_MIN_DURATION`),别的参数用 `PG_EXTRA_ARGS`。
 
 网关的上限(`NGINX_MEM_LIMIT`,缺省 320 MB)里,静态资源的缓存(内存盘)最多占 64 MB,另外每个 CPU 核约占 4 MB:超过 64 核的机器把它调大。
 前端静态资源(没压缩的)加起来超过 10 MB 的项目(底座 2.6 MB)还要调大内存盘,否则有人短时间内把全部文件取一遍就能塞满它,那几秒里别人取没存过的文件
 会断在一半:在 `compose.project.yml` 里给 `nginx` 写 `tmpfs: ["/var/cache/nginx/assets:size=128m"]`,`NGINX_MEM_LIMIT` 也多给 64 MB(`384m`)。
+
+**数据库的内存参数**缺省就是 postgres 自己的缺省值,部署脚本不会替你改。数据量上来、机器内存富余时,照下表写进 `.env.prod`,重新打包部署:
+
+| 服务器内存 | `PG_SHARED_BUFFERS` | `PG_EFFECTIVE_CACHE_SIZE` | `PG_MIGRATE_MEM` |
+|---|---|---|---|
+| 不设时的值 | `128MB` | `4GB` | 跟数据库走(64 MB) |
+| 4 GB 及以下 | 不设 | 不设 | 不设 |
+| 8 GB | `1GB` | 不设 | `256MB` |
+| 16 GB | `3GB` | `8GB` | `512MB` |
+| 32 GB | `6GB` | `16GB` | `512MB` |
+| 64 GB 及以上 | `8GB` | `32GB` | `512MB` |
+
+- **表里是一台服务器只跑一个项目的值**,几个项目就平分。给 pg 容器设了内存上限的(`PG_MEM_LIMIT`,或 `compose.project.yml` 里的 `mem_limit`),
+  按上限查表,不按整机:共享缓冲区是慢慢占满的,设得比上限还大,起来时一切正常,占到上限数据库就被内核杀掉。
+- **不急着设**。主要的好处是少写盘:实测同样的写入量,共享缓冲区从 128 MB 调到 2.4 GB,数据页写盘从 1443 MB 降到 576 MB;读查询在数据都进了
+  系统缓存时看不出差别。`PG_MIGRATE_MEM` 让迁移里建索引快一些(实测 9.3 → 7.0 秒)。
+- **前两项改了要重建一次数据库容器**:下次部署时自动做,正好在查库的接口会报错一两秒。`PG_MIGRATE_MEM` 只管迁移自己的连接,不用重建。
+- **和 `/dev/shm` 无关**:调大共享缓冲区不用跟着调 `PG_SHM_SIZE`。那个只给并行查询用,日志里出现 `could not resize shared memory segment` 才调大。
+- **系统不许超额分配内存的**(`sysctl vm.overcommit_memory` 是 `2`):共享缓冲区启动时就要一次申请到,申请不到数据库起不来,日志里是
+  `could not map anonymous shared memory`。设之前看 `grep Commit /proc/meminfo`,`CommitLimit` 减 `Committed_AS` 要比要设的值大出一截。
+  已经起不来了(`rollback.sh` 也要先连上数据库,这时用不了):在服务器的部署目录里删掉 `.env` 的这一行,执行
+  `docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml up -d --wait pg`(有项目钩子时再加 `-f compose.project.yml`),
+  数据库就回来了,数据不受影响;再改本机的 `.env.prod`,重新打包部署。
 
 ## 数据迁移(旧服务器 → 新服务器)
 
