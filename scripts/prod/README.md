@@ -131,6 +131,8 @@ TRANSCODER_WORKERS=2
 - **第三方镜像**(redis 之类)写死**固定版本**:不写 tag 或写 `latest` 打包时会停下。build.sh 和底座的第三方镜像一样拉下来、一起导出,
   服务器不用连 Docker Hub。它的服务名(给 `build.sh <服务名>` 用)取镜像名的最后一段(`redis:7.4.1-alpine` → `redis`);
   和底座用的是同一个镜像就不再单独算。
+- **连接数多的服务要抬文件描述符上限**:Docker 29 起容器里缺省只有 1024,一条连接占一个。Rust 写的服务照底座的 app 加一行
+  `ulimits: { nofile: 65536 }`;Node、Go 写的和 redis 启动时会自己抬高,不用写。
 - **配置**:compose 用同目录的 `.env` 做插值,`${MEDIA_KEY_SECRET}` 直接能用;写成 `${…:?说明}` 漏配时起不来、报得清楚。
   只在 `environment` 里点名要的几项,别 `env_file: .env`:整份 `.env` 里有全部数据库密码(最小权限,见 `docker-compose.prod.yml` 的文件头)。
 - **随版本走**:部署包里有它,就存进那一版的 `releases/<包名>/`。退回没有它的版本时部署目录里的会删掉,项目服务被

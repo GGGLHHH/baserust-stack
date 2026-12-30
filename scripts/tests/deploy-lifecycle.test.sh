@@ -195,6 +195,7 @@ make_pkg v1 t1
 deploy 0 v1
 check "跑的是 v1" "v1 v1" "$(running)"
 check "数据库容器还是原来那个" "$pg_before" "$(cid pg)"
+check "app / idm 的文件描述符上限抬高了" "65536 65536" "$(for s in app idm; do "${COMPOSE[@]}" exec -T "$s" sh -c 'ulimit -n' </dev/null; done | tr '\n' ' ' | sed 's/ $//')"
 check "升级前自动备份了库" 1 "$(backups "$BEFORE" | wc -l)"
 check "没有 NGINX_BIND 时保持绑所有网卡(没指定地址)" "" "$(docker inspect -f '{{(index (index .HostConfig.PortBindings "80/tcp") 0).HostIp}}' "$(cid nginx)")"
 check "提示端口和代理层数的风险" yes "$(out_has 'NGINX_BIND=127.0.0.1')"
