@@ -9,7 +9,8 @@
 #
 # 只回程序,不动数据。新版本的迁移改过表结构时,旧程序认不得(旧版的迁移任务看到不认识的迁移会报错),脚本会先检查并停下:
 #   - 迁移能回退:先用现在这版的 migrate 把多出来的几条 revert 掉,再回滚。具体命令会打印出来;
-#   - 不能(迁移改了数据、down 脚本做不到无损):用 --restore 换成升级前自动备份的那一份。
+#   - 不能(迁移改了数据、down 脚本做不到无损;或者多出来的编号比那一版自己的小,revert 会先退掉那一版的):用 --restore 换成
+#     升级前自动备份的那一份。
 # .env 和密钥也回到那一版:升级之后换过的密码会退回旧值。之后要重新发版,照常打包部署即可。
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
@@ -39,6 +40,7 @@ if [ -n "$LIST" ]; then
   done
   exit 0
 fi
+check_wait_seconds
 [ -n "$TARGET" ] || TARGET="$({ good_releases | grep -vxF "$CURRENT" || true; } | awk 'NR == 1')"
 [ -n "$TARGET" ] || die "没有可以退回的版本(只部署过一版)"
 [ -f "$RELEASES/$TARGET/docker-compose.prod.yml" ] || die "没有这个版本:$TARGET(bash rollback.sh --list)"
@@ -57,18 +59,29 @@ if [ -z "$RESTORE" ]; then
   step "检查数据库:有没有那一版不认识的迁移"
   # 那一版认识的迁移在它的 migrate 镜像里(migrations/<schema>/<编号>_*.up.sql),已执行的在各 schema 的 _sqlx_migrations。
   # 用现在的配置、只换镜像来跑:那一版的 .env 里可能是旧密码。
-  image="$(release_images "$RELEASES/$TARGET" | grep "^$NAME-migrate:")" || die "那一版的 compose 里没有 migrate 镜像"
-  known="$(docker run --rm --network none --entrypoint sh "$image" -c 'cd migrations && ls -d */*.up.sql' \
-    | sed -E 's#^([^/]+)/0*([0-9]+)_.*#\1 \2#' | sort -u)" || die "读不出那一版的迁移列表"
-  extra=
+  image="$(migrate_image "$RELEASES/$TARGET")" || die "那一版的 compose 里没有 migrate 镜像"
+  known="$(known_migrations "$image")" || die "读不出那一版的迁移列表"
+  extra=; buried=
   for schema in $(cut -d' ' -f1 <<<"$known" | sort -u); do
-    role="$(env_of "$(tr '[:lower:]' '[:upper:]' <<<"$schema")_DB_USER")"; role="${role:-$schema}"
-    applied="$(echo "select format('select version from %I._sqlx_migrations order by version desc', '$role') where to_regclass(format('%I._sqlx_migrations', '$role')) is not null \\gexec" | pg_sql)" \
-      || die "读不出已执行的迁移"
-    count=0
-    for v in $applied; do grep -qxF "$schema $v" <<<"$known" || count=$((count + 1)); done
+    applied="$(applied_migrations "$schema")" || die "读不出已执行的迁移"
+    count=0; own=
+    while read -r line; do   # 编号从大到小
+      if [ -z "$line" ]; then continue; fi
+      if grep -qxF "$line" <<<"$known"; then own=1; continue; fi
+      count=$((count + 1))
+      [ -z "$own" ] || buried+=" ${line/ //}"
+    done <<<"$applied"
     [ "$count" -eq 0 ] || extra+="    $COMPOSE_HINT run --rm --no-deps -T migrate revert $schema   # 执行 $count 次"$'\n'
   done
+  if [ -n "$buried" ]; then
+    # 项目自己的迁移从 1000 编起,底座后来加的编号比它小
+    echo "❌ 现在的库里有那一版不认识的迁移,只换程序起不来。只能连库一起退回升级前的备份(之后产生的数据会丢):" >&2
+    echo "    bash rollback.sh $TARGET --restore <备份目录>" >&2
+    echo "    升级前自动备份的是名字带 before-deploy 的那些:bash restore.sh --list" >&2
+    echo "  别用 migrate revert 逐条退:它每次退编号最大的一条,而多出来的$buried 编号比那一版自己的迁移小," >&2
+    echo "  会先把那一版自己的表连数据一起删掉。" >&2
+    exit 1
+  fi
   if [ -n "$extra" ]; then
     echo "❌ 现在的库里有那一版不认识的迁移,只换程序起不来。二选一:" >&2
     echo "  1. 迁移能无损回退:先停服务,把多出来的迁移逐条回退,再回滚" >&2

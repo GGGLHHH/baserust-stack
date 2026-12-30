@@ -15,10 +15,12 @@
 #   4. 备份:在线、没变的文件和上一份共用、按份数清理、失败不留半成品也不动旧备份
 #   5. 恢复:库、文件回到备份那一刻,补上优化器统计,JetStream 清空、最近 7 天的事件重发;损坏的备份被拒、现有数据不动;
 #      以前 gzip 压的备份照样能恢复
-#   6. 缺镜像的包、迁移在真数据上报错的包在动手之前被拒;起不来的版本部署失败并能退回
+#   6. 缺镜像的包、迁移在真数据上报错的包在动手之前被拒;起不来的版本部署失败并能退回;迁移比等服务的时限还慢照样部署成功,
+#      失败时停住、说清楚执行了几条,同时换了密码和密钥也能一条命令退回去;有人占着锁时说出是谁;上次断开的部署留下的迁移还在跑就等它
 #   7. 项目钩子:compose.project.yml 加的服务和镜像、project.env.template 的密钥随部署起来;回滚到没有它的版本时服务撤掉;
 #      project-data 里的目录跟着备份、恢复
 #   8. 旧服务器导出 → 导入(migrate-export.sh / migrate-import.sh),项目服务一起停、一起起
+#   9. 底座后来加的迁移编号比项目自己的小:回滚不给 revert 命令(会先退掉项目自己的表),只能连库一起退
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -58,7 +60,9 @@ pinned() { sed -n "s#^ *image: *\($1:[^ ]*\).*#\1#p" "$STACK/baserust/docker-com
 
 # ── 桩镜像 ─────────────────────────────────────────────
 NGINX="$(pinned nginx)"; POSTGRES="$(pinned postgres)"
-build_images() { # $1=版本号 $2=tag $3=要不要带第 2 条迁移(bad = 再带一条在真数据上会报错的) $4=web 的首页状态码
+# $1=版本号 $2=tag $4=web 的首页状态码 $3=比 v0 多带哪些迁移:no | yes(加一列)| bad(加一列,再来一条在真数据上会报错的)|
+# fail(只有报错的那条)| slow(加一列,要 40 秒)| own(项目自己的 1000 号)| own+yes(1000 号,和底座后来加的 2 号)
+build_images() {
   local c="$WORK/ctx-$1"
   mkdir -p "$c/migrations/app" "$c/migrations/idm"
   cat >"$c/app.conf" <<EOF
@@ -84,11 +88,15 @@ create table users (id int primary key);
 create table tenant_members (user_id int);
 SQL
   echo 'drop table tenant_members; drop table users;' >"$c/migrations/idm/0001_init.down.sql"
-  if [ "$3" != no ]; then
-    echo "alter table widgets add column price int not null default 7;" >"$c/migrations/app/0002_price.up.sql"
-    echo "alter table widgets drop column price;" >"$c/migrations/app/0002_price.down.sql"
-  fi
-  if [ "$3" = bad ]; then echo "alter table widgets add constraint only_one check (id < 2);" >"$c/migrations/app/0003_bad.up.sql"; fi
+  case "$3" in yes|bad|slow|own+yes)
+    echo "alter table widgets add column price int not null default 7;$([ "$3" != slow ] || echo ' select pg_sleep(40);')" >"$c/migrations/app/0002_price.up.sql"
+    echo "alter table widgets drop column price;" >"$c/migrations/app/0002_price.down.sql" ;;
+  esac
+  case "$3" in bad|fail) echo "alter table widgets add constraint only_one check (id < 2);" >"$c/migrations/app/0003_bad.up.sql" ;; esac
+  case "$3" in own*)
+    echo "create table orders (id int primary key);" >"$c/migrations/app/1000_orders.up.sql"
+    echo "drop table orders;" >"$c/migrations/app/1000_orders.down.sql" ;;
+  esac
   # 照 sqlx migrate 的行为:跑没执行过的;库里有这个镜像不认识的编号就报错退出
   cat >"$c/migrate.sh" <<'SH'
 #!/bin/sh
@@ -335,6 +343,53 @@ check "首页 500 的版本:部署失败,提示怎么退" yes "$(out_has 'rollba
 run 0 "${COMPOSE[@]}" run --rm --no-deps -T migrate revert app
 run 0 bash "$D/rollback.sh"
 check "退回上一个好的版本" "v1 v1" "$(running)"
+unrehearsed() { run "$1" env DEPLOY_DIR="$D" DEPLOY_SKIP_REHEARSAL=1 DEPLOY_WAIT_SECONDS=30 bash "$WORK/pkg-$2/deploy.sh"; }
+build_images vslow tslow slow 200
+make_pkg vslow tslow
+app_before="$(cid app)"
+for wrong in abc 0 99999999999999999999; do
+  run 1 env DEPLOY_DIR="$D" DEPLOY_WAIT_SECONDS="$wrong" bash "$WORK/pkg-vslow/deploy.sh"
+  check "DEPLOY_WAIT_SECONDS=$wrong:什么都没动就停下" "yes $app_before" "$(out_has 'DEPLOY_WAIT_SECONDS 要是') $(cid app)"
+done
+run 0 env DEPLOY_WAIT_SECONDS=abc bash "$D/rollback.sh" --list
+# 占着锁,等迁移真的来等它了,再多占 10 秒(最多占 3 分钟)。前面换过密码,这次部署会重建数据库容器,连接断了就重新占
+until sql "do \$\$ begin
+  lock table app.widgets in access share mode;
+  for i in 1..180 loop
+    perform pg_stat_clear_snapshot();
+    exit when exists (select from pg_stat_activity where wait_event_type = 'Lock' and query like '%alter table widgets%');
+    perform pg_sleep(1);
+  end loop;
+  perform pg_sleep(10);
+end \$\$" >/dev/null 2>&1; do sleep 1; done && sql "select count(*) from app.widgets" >"$WORK/waited" &   # 放开之后反过来等迁移
+run 0 env DEPLOY_DIR="$D" DEPLOY_SKIP_BACKUP=1 DEPLOY_WAIT_SECONDS=30 DEPLOY_PROGRESS_SECONDS=4 bash "$WORK/pkg-vslow/deploy.sh"
+wait
+check "迁移比等服务的时限还慢:照样部署成功" "vslow vslow 7" "$(running) $(sql 'select max(price) from app.widgets')"
+check "别人在等迁移:等到迁移做完,不叫人去断迁移" "2 0" "$(cat "$WORK/waited") $(grep '在等别人放开锁' "$WORK/out" | grep -vc 'lock table app.widgets')"
+check "迁移在等锁:说出在等谁" "yes yes" "$(out_has '在等别人放开锁:pid') $(out_has 'lock table app.widgets in access share mode')"
+run 0 "${COMPOSE[@]}" stop app idm
+run 0 "${COMPOSE[@]}" run --rm --no-deps -T migrate revert app
+run 0 bash "$D/rollback.sh"
+check "退回 v1" "v1 v1" "$(running)"
+build_images vfail tfail fail 200
+(cd "$STACK" && bash scripts/prod/init.sh --rotate db >/dev/null && bash scripts/prod/init.sh --rotate jwt >/dev/null)
+make_pkg vfail tfail
+unrehearsed 1 vfail
+check "一条都没执行就失败:说清楚,app / idm 停着" "yes yes 0" "$(out_has 'only_one') $(out_has '执行了 0 条,还差 1 条。网站现在停着') $("${COMPOSE[@]}" ps -q --status running app idm | wc -l)"
+run 0 bash "$D/rollback.sh"
+check "同时换了数据库密码和 JWT 密钥,也能一条命令退回去" "v1 v1 v1c" "$(running) $(cat "$D/releases/.current")"
+app_pw="$("${COMPOSE[@]}" exec -T app printenv APP_DB_PASSWORD </dev/null)"
+check "app 手里的密码连得上库" 1 "$("${COMPOSE[@]}" exec -T -e PGPASSWORD="$app_pw" pg sh -c 'psql -X -h "$(hostname -i | cut -d" " -f1)" -U app -d "$POSTGRES_DB" -qAt -c "select 1"' </dev/null)"
+build_images vbad tbad bad 200
+make_pkg vbad tbad
+unrehearsed 1 vbad
+check "做到一半失败:说清楚执行了几条,app / idm 停着" "yes 0" "$(out_has '执行了 1 条,还差 1 条') $("${COMPOSE[@]}" ps -q --status running app idm | wc -l)"
+run 0 "${COMPOSE[@]}" run --rm --no-deps -T migrate revert app
+run 0 bash "$D/rollback.sh"
+check "退掉执行过的那条就能回滚" "v1 v1" "$(running)"
+leftover="$("${COMPOSE[@]}" run -d --rm --no-deps --entrypoint sleep migrate 15 2>/dev/null | tail -n 1)"
+deploy 0 v1c
+check "上次断开的部署留下的迁移还在跑:等它结束再往下走" "yes " "$(out_has '上次的迁移还在跑') $(docker ps -q --filter "id=$leftover")"
 
 echo "▶ 7. 项目钩子:自己的服务、镜像、密钥"
 echo 'MEDIA_KEY_SECRET={{random_hex:64}}' >"$HOOKS/project.env.template"
@@ -384,6 +439,13 @@ run 0 bash "$D/restore.sh" "$media_backup" --yes --files-only
 check "跟着文件一起恢复,恢复前的留着" "one missing two" "$(media a.txt) $(media late.txt) $(cat "$D/data/media.before-restore/a.txt")"
 check "恢复之后项目服务在跑,看到的是恢复出来的" "running one" "$(svc_state transcoder) $(docker exec "$(docker ps -q --filter "label=com.docker.compose.project=$N" --filter label=com.docker.compose.service=transcoder)" cat /media/a.txt)"
 
+build_images vfail tfail fail 200
+make_pkg vfail tfail   # 这一版去掉了项目服务,上一版的还在跑
+unrehearsed 1 vfail
+check "跑迁移前把上一版的项目服务也停掉" exited "$(svc_state transcoder)"
+run 0 bash "$D/rollback.sh"
+check "退回去:项目服务也回来了" "v4 running" "$(cat "$D/releases/.current") $(svc_state transcoder)"
+
 echo "▶ 8. 换服务器:导出 → 导入"
 cp "$STACK"/scripts/prod/migrate-*.sh "$WORK/"
 run 0 env MIGRATE_OUT="$WORK/migrate" bash "$WORK/migrate-export.sh" "$D"
@@ -397,6 +459,20 @@ run 0 bash "$WORK/migrate-import.sh" "$D"
 check "导入后数据回来了" "2 hello v1 v1" "$(sql 'select count(*) from app.widgets') $(get keep.txt) $(running)"
 check "导入后项目服务也起来了" running "$(svc_state transcoder)"
 check "项目的数据目录也搬过来了" one "$(media a.txt)"
+
+echo "▶ 9. 底座后来加的迁移,编号比项目自己的小"
+build_images v5 t5 own 200
+make_pkg v5 t5
+deploy 0 v5
+sql "insert into app.orders values (1)" >/dev/null
+build_images v6 t6 own+yes 200
+make_pkg v6 t6
+deploy 0 v6
+check "跑的是 v6" "v6 v6 7" "$(running) $(sql 'select max(price) from app.widgets')"
+run 1 bash "$D/rollback.sh"
+check "回滚被拦下:不给 revert 命令,说清楚为什么" "no yes" "$(out_has 'run --rm --no-deps -T migrate revert') $(out_has '多出来的 app/2 编号比那一版自己的迁移小')"
+run 0 bash "$D/rollback.sh" v5 --restore "$BK/$(last_backup "$BEFORE")"
+check "连库一起退:项目自己的表和数据都在" "v5 v5 1" "$(running) $(sql 'select count(*) from app.orders')"
 
 echo
 if [ "$fails" -gt 0 ]; then echo "❌ $fails 项不通过"; exit 1; fi

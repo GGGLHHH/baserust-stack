@@ -46,6 +46,7 @@ if [ -n "$LIST" ]; then
   done
   exit 0
 fi
+check_wait_seconds
 [ -n "$SRC" ] || die "缺备份目录:bash restore.sh <备份目录>(--list 列出本机的备份)"
 SRC="$(cd "$SRC" 2>/dev/null && pwd -P)" || die "没有这个目录"
 FILES_SRC="$SRC/minio"

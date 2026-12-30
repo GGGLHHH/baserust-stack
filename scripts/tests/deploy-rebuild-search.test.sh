@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # scripts/prod/deploy.sh 的回归测试:search 读模型回填(rebuild_search)和「从多租户之前的版本升级」时先停 app / idm。
 #
-# docker 换成桩(记录调用;`compose exec pg …` 在本机执行、连真 PG;整栈 `up` 时执行一段 SQL 模拟迁移 + 投影器),
+# docker 换成桩(记录调用;`compose exec pg …` 在本机执行、连真 PG;跑 migrate 时执行一段 SQL 模拟迁移,整栈 `up` 时再执行一段
+# 模拟投影器),
 # 建库脚本(00 / 10)是真的,在真 PG 上跑。会建临时库 deploy_verify 和 dv_* 账号,结束时(含失败)删掉。
 # 要 root(deploy.sh 要求)、bash、psql 和一个能建库建账号的 PG 超级用户,所以在 postgres 镜像里跑:
 #   docker run --rm --network container:<pg 容器> -v "$PWD:/w" -w /w \
@@ -51,6 +52,7 @@ case "$1" in
   info) exit 0 ;;
   inspect) echo running; exit 0 ;;
   compose) shift ;;
+  run) printf '%s\n' app/0001_init.up.sql idm/0001_init.up.sql; exit 0 ;;   # 看 migrate 镜像里有哪些迁移
   *) echo "docker $*" >>"$STUB_LOG"; exit 0 ;;
 esac
 [ "${1:-}" = version ] && { echo 2.29.0; exit 0; }
@@ -84,7 +86,7 @@ case "$sub" in
     done
     if [ "${#services[@]}" -eq 0 ]; then
       echo "up (整栈)" >>"$STUB_LOG"
-      # 整栈 up:迁移把库升到多租户结构,服务起来后投影器往成员索引写了一行
+      # 服务起来后投影器往成员索引写了一行
       psql -X -v ON_ERROR_STOP=1 -q -d "$POSTGRES_DB" -f "$STUB_ON_UP" >/dev/null
     else
       echo "up ${services[*]}" >>"$STUB_LOG"
@@ -92,17 +94,27 @@ case "$sub" in
     ;;
   run)
     echo "run $*" >>"$STUB_LOG"
-    [ -z "${STUB_RUN_FAIL:-}" ]
+    case "$*" in
+      *rebuild-search) [ -z "${STUB_RUN_FAIL:-}" ] ;;
+      *migrate) psql -X -v ON_ERROR_STOP=1 -q -d "$POSTGRES_DB" -f "$STUB_ON_MIGRATE" ;;
+    esac
     ;;
+  config) echo dvtest-migrate:t1 ;;   # config --images
   stop) echo "stop $*" >>"$STUB_LOG" ;;
   *) ;;
 esac
 STUB
 chmod +x "$WORK/bin/docker"
-export PATH="$WORK/bin:$PATH" STUB_ON_UP="$WORK/on-up.sql"
-cat >"$STUB_ON_UP" <<'SQL'
+export PATH="$WORK/bin:$PATH" STUB_ON_MIGRATE="$WORK/on-migrate.sql" STUB_ON_UP="$WORK/on-up.sql"
+cat >"$STUB_ON_MIGRATE" <<'SQL'
+-- 台账:app 的那份 10-tenancy-roles 已经建好了(空的)
+create table if not exists dv_app._sqlx_migrations (version bigint primary key, description text not null,
+  installed_on timestamptz not null default now(), success boolean not null, checksum bytea not null, execution_time bigint not null);
+create table if not exists dv_idm._sqlx_migrations (like dv_app._sqlx_migrations including all);
+insert into dv_app._sqlx_migrations (version, description, success, checksum, execution_time) values (1, 'init', true, '', 0);
+insert into dv_idm._sqlx_migrations (version, description, success, checksum, execution_time) values (1, 'init', true, '', 0);
 create table if not exists dv_idm.users (id uuid primary key, deleted_at timestamptz);
-create table if not exists dv_idm.tenant_members (tenant_id uuid not null, user_id uuid not null);
+create table dv_idm.tenant_members (tenant_id uuid not null, user_id uuid not null);
 insert into dv_idm.tenant_members values (gen_random_uuid(), gen_random_uuid());
 -- 同 search 迁移 0003:旧的 admin_user_index 改名成 account_index,再建新的成员索引
 do $$ begin
@@ -114,7 +126,9 @@ do $$ begin
     end if;
   end if;
 end $$;
-create table if not exists dv_srch.admin_user_index (tenant_id uuid, user_id uuid);
+create table dv_srch.admin_user_index (tenant_id uuid, user_id uuid);
+SQL
+cat >"$STUB_ON_UP" <<'SQL'
 insert into dv_srch.account_index values (gen_random_uuid());
 insert into dv_srch.admin_user_index values (gen_random_uuid(), gen_random_uuid());
 SQL
@@ -132,6 +146,7 @@ printf 'package: dvtest-deploy\nstack: test\n' >"$PKG/VERSION"
   echo "NGINX_PORT=18080"
   echo "BACKUP_TIME=off"
   echo "BACKUP_DIR=$WORK/backup"
+  for k in APP IDM CONTENT SEARCH OPS; do n="${k}_DB_USER"; echo "$n=${!n}"; done
   for k in APP_DB_OWNER_PASSWORD APP_DB_SYSTEM_PASSWORD CONTENT_DB_OWNER_PASSWORD CONTENT_DB_SYSTEM_PASSWORD \
            SEARCH_DB_OWNER_PASSWORD SEARCH_DB_SYSTEM_PASSWORD; do echo "$k=pwd"; done
 } >"$PKG/.env"
@@ -168,7 +183,8 @@ old_version_db
 deploy 1
 check "部署成功" 0 "$rc"
 check "拆账号之前先停 app / idm" yes "$(before 'stop app idm' 'exec 10-tenancy-roles')"
-check "迁移(整栈 up)之前先停 app / idm" yes "$(before 'stop app idm' 'up (整栈)')"
+check "迁移之前先停 app / idm" yes "$(before 'stop app idm' 'run .* migrate$')"
+check "迁移单独跑完,再起整栈" yes "$(before 'run .* migrate$' 'up (整栈)')"
 check "投影器写过行也照样回填" yes "$(before 'up (整栈)' 'run .* rebuild-search$')"
 check "回填完清掉标记" no "$([ -e "$MARK" ] && echo yes || echo no)"
 
@@ -176,13 +192,15 @@ echo "▶ 2. 已经是多租户的库再部署"
 deploy 2
 check "部署成功" 0 "$rc"
 check "不停 app / idm" no "$(has 'stop app idm')"
+check "没有新迁移:不单独跑" no "$(has 'run .* migrate$')"
 check "不回填" no "$(has 'run .* rebuild-search$')"
 
 echo "▶ 3. 全新库"
 new_db
 deploy 3
 check "部署成功" 0 "$rc"
-check "不停 app / idm" no "$(has 'stop app idm')"
+check "没有旧容器:不停 app / idm" no "$(has 'stop app idm')"
+check "先建表,再起整栈" yes "$(before 'run .* migrate$' 'up (整栈)')"
 check "不回填" no "$(has 'run .* rebuild-search$')"
 
 echo "▶ 4. 回填失败 → 下次部署补上"
