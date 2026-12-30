@@ -74,6 +74,14 @@ start_pg() {
   "${COMPOSE[@]}" logs --tail=50 pg; die "数据库起不来"
 }
 
+# 恢复导出文件时同时跑几路:一半的核(网站还在跑),最多 4 路,再多不会更快。RESTORE_JOBS=<几路> 自己定。
+restore_jobs() {
+  local jobs="${RESTORE_JOBS:-}" half=$(($(nproc) / 2))
+  [ -n "$jobs" ] || jobs=$((half < 1 ? 1 : half > 4 ? 4 : half))
+  [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "RESTORE_JOBS 要是正整数:$jobs"
+  echo "$jobs"
+}
+
 # 以超级用户跑标准输入里的 SQL,每行一条结果,出错即停。$1=库名(缺省 POSTGRES_DB)
 # shellcheck disable=SC2120  # 参数由 restore.sh 传
 pg_sql() {

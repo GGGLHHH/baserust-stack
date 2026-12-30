@@ -13,7 +13,8 @@
 #   2. 带迁移的升级:直接回滚会被拦下并给出 revert 命令;照着做能退;也能连库一起退回升级前的备份
 #   3. 换了数据库密码和 JWT 密钥的升级:密码真的生效(含超级用户),挂载密钥的容器重建
 #   4. 备份:在线、没变的文件和上一份共用、按份数清理、失败不留半成品也不动旧备份
-#   5. 恢复:库、文件回到备份那一刻,JetStream 清空、最近 7 天的事件重发;损坏的备份被拒、现有数据不动
+#   5. 恢复:库、文件回到备份那一刻,补上优化器统计,JetStream 清空、最近 7 天的事件重发;损坏的备份被拒、现有数据不动;
+#      以前 gzip 压的备份照样能恢复
 #   6. 缺镜像的包、迁移在真数据上报错的包在动手之前被拒;起不来的版本部署失败并能退回
 #   7. 项目钩子:compose.project.yml 加的服务和镜像、project.env.template 的密钥随部署起来;回滚到没有它的版本时服务撤掉;
 #      project-data 里的目录跟着备份、恢复
@@ -289,8 +290,10 @@ run 1 bash "$D/restore.sh" "$WORK/bad" --yes
 check "损坏的备份被拒" yes "$(out_has '校验和不对')"
 run 1 bash "$D/restore.sh" "$good"
 check "没输入项目名确认:不动" yes "$(out_has '没确认')"
+run 1 env RESTORE_JOBS=abc bash "$D/restore.sh" "$good" --yes
+check "RESTORE_JOBS 写错了:说清楚,不动" yes "$(out_has 'RESTORE_JOBS 要是正整数')"
 check "拒绝之后服务还在跑,没重启过" "$app_before v1 v1" "$(cid app) $(running)"
-run 0 bash "$D/restore.sh" "$good" --yes
+run 0 env RESTORE_JOBS=2 bash "$D/restore.sh" "$good" --yes
 check "库回到备份那一刻" "2 0" "$(sql "select (select count(*) from app.widgets) || ' ' || (select count(*) from app.broken)")"
 check "文件回到备份那一刻" "hello new missing" "$(get keep.txt) $(get new.txt) $(get late.txt)"
 check "JetStream 清空了" no "$(exists "$D/data/nats/marker")"
@@ -298,8 +301,15 @@ check "Redis 清空了" "" "$("${COMPOSE[@]}" exec -T redis redis-cli get stale 
 check "最近 7 天发布过的事件改回未发布,更早的不动" "2 1" "$(sql "select count(*) filter (where published_at is null) || ' ' || count(*) filter (where published_at is not null) from app.outbox")"
 check "恢复前的旧数据留着" "t yes" "$(sql "select count(*) = 1 from pg_database where datname like '%_before_restore'") $(exists "$D/data/minio.before-restore")"
 check "服务起来了" "v1 v1" "$(running)"
+check "优化器统计补上了" t "$(sql "select count(*) > 0 from pg_stats where schemaname = 'app' and tablename = 'widgets'")"
 run 0 bash "$D/restore.sh" --list
 check "能列出备份" yes "$(out_has "$good")"
+cp -a "$good" "$WORK/gzip"   # 以前的备份:pg_dump 缺省的 gzip
+"${COMPOSE[@]}" exec -T pg sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' >"$WORK/gzip/db.dump" </dev/null
+(cd "$WORK/gzip" && sha256sum db.dump counts.txt minio.list >SHA256SUMS)
+sql "truncate app.widgets" >/dev/null
+run 0 env RESTORE_JOBS=1 bash "$D/restore.sh" "$WORK/gzip" --yes --db-only
+check "以前 gzip 压的备份照样能恢复(单线程)" "2 v1 v1" "$(sql 'select count(*) from app.widgets') $(running)"
 
 echo "▶ 6. 缺镜像的包、起不来的版本"
 make_pkg vmissing nosuchtag

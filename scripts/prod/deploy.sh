@@ -9,7 +9,7 @@
 #
 # 环境变量:DEPLOY_DIR(部署目录,缺省取 .env)、DEPLOY_SKIP_BACKUP=1(升级前不备份库,也就不试跑迁移)、
 #           DEPLOY_SKIP_REHEARSAL=1(不试跑迁移)、DEPLOY_REBUILD_SEARCH=1(强制回填 search 读模型)、
-#           DEPLOY_KEEP_RELEASES(留几版,缺省 3)
+#           DEPLOY_KEEP_RELEASES(留几版,缺省 3)、RESTORE_JOBS(试跑时恢复备份同时跑几路,缺省一半的核、最多 4)
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 umask 077
@@ -70,17 +70,23 @@ migrate_image() { release_images "$1" | grep "^$NAME-migrate:"; }   # $1=配置�
 rehearse_migrations() ( # $1=备份目录。圆括号:在子 shell 里跑,换掉的目录、COMPOSE 不带出去
   need_kb="$(pg_sql <<<"select pg_database_size(current_database()) / 1024 * 2 + 102400")" || exit 1   # 数据 + 日志,加一个空库
   image="$(migrate_image "$PKG_DIR")" || exit 1
+  jobs="$(restore_jobs)" || exit 1
   cd "$PKG_DIR" || exit 1
   load_project
-  # 镜像名里有项目名,换了项目名要写死。运行参数不用 .env 里的(可能配了归档之类);内存不够时先杀它,别伤到正在跑的
+  # 镜像名里有项目名,换了项目名要写死。运行参数不用 .env 里的(可能配了归档之类):用完就删的库,不等落盘、少写日志。
+  # 内存不够时先杀它、抢 CPU 时让着别人,别伤到正在跑的
+  export REHEARSAL_BACKUP="$1"
   cat >compose.rehearsal.yml <<EOF
 services:
   migrate: { image: "$image" }
   pg:
-    command: postgres -c fsync=off
+    command: postgres -c fsync=off -c full_page_writes=off -c wal_level=minimal -c max_wal_senders=0
     restart: "no"
     oom_score_adj: 1000
-    volumes: ["rehearsal:/var/lib/postgresql/data"]
+    cpu_shares: 128
+    volumes:
+      - rehearsal:/var/lib/postgresql/data
+      - { type: bind, source: "\${REHEARSAL_BACKUP}", target: /backup, read_only: true }
 volumes: { rehearsal: {} }
 EOF
   chmod -R a+rX scripts/initdb   # pg 容器要读
@@ -93,7 +99,8 @@ EOF
   free_kb="$("${COMPOSE[@]}" exec -T pg df -Pk /var/lib/postgresql/data </dev/null | awk 'NR == 2 { print $4 }')"
   [ "$free_kb" -gt "$need_kb" ] || die "空间不够:要约 $((need_kb / 1024)) MB,docker 的数据盘只有 $((free_kb / 1024)) MB"
   "${COMPOSE[@]}" exec -T pg sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" -T template0 "$POSTGRES_DB" \
-    && exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-privileges --exit-on-error' <"$1/db.dump" || die "备份恢复不到临时库里"
+    && exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" -j "$1" --no-privileges --exit-on-error /backup/db.dump' sh "$jobs" </dev/null \
+    || die "备份恢复不到临时库里"
   prepare_roles
   "${COMPOSE[@]}" run --rm --no-deps -T migrate 2>&1 | sed 's/^/  /' || die "迁移报错"
   echo "  ✓ 通过"
