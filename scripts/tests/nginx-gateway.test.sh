@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 网关配置(baserust/nginx.conf、deploy/nginx.conf)的回归测试:真起一个 nginx,后面接桩上游,
 # 查这几件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么、到 MinIO 的连接复不复用、什么压缩、静态资源存在网关对不对、
-# 换了后端容器后多久跟上。
+# 换了后端容器后多久跟上。最后验一下外层代理的参考配置(deploy/prod/outer-nginx.conf.example)。
 #   bash scripts/tests/nginx-gateway.test.sh        (要 docker;Git Bash 也行)
 #   NGINX_IMAGE=nginx:<版本> …                      换 nginx 版本(缺省取 baserust/docker-compose.prod.yml 里钉的那个)
 #
@@ -98,7 +98,7 @@ http {
         }
         location / {
             default_type application/json;
-            return 200 '{"who":"$1","port":"\$server_port","len":"\$content_length","connection":"\$connection"}';
+            return 200 '{"who":"$1","port":"\$server_port","len":"\$content_length","connection":"\$connection","from":"\$http_x_forwarded_for"}';
         }
     }
 }
@@ -276,8 +276,27 @@ suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = �
   NET=""
 }
 
+# 外层代理的参考配置:网关换成桩、证书去掉,别的原样
+outer_example() {
+  local example="$STACK/deploy/prod/outer-nginx.conf.example" out
+  echo "▶ ${example#"$STACK"/}"
+  { echo 'events {}'; echo 'http {'; sed -e 's/server 127\.0\.0\.1:8080;/server app:8080;/' -e 's/listen 80;/listen 81;/' -e 's/listen 443 ssl http2;/listen 80;/' -e '/ssl_certificate/d' "$example"; echo '}'; } >"$WORK/outer.conf"
+  NET="$PREFIX-net"
+  docker network create "$NET" >/dev/null
+  CONTAINERS+=("$(start_nginx "$PREFIX-app" "$(stub_conf app)" --network-alias app)")
+  GW="$(start_nginx "$PREFIX-outer" "$WORK/outer.conf")"
+  CONTAINERS+=("$GW")
+  for _ in $(seq 1 50); do gw_curl -o /dev/null http://127.0.0.1/ && break; sleep 0.2; done
+  out="$(gw_curl http://127.0.0.1/a http://127.0.0.1/b)"
+  check "连着两个请求,用的是同一条到网关的连接" 1 "$(grep -o '"connection":"[0-9]*"' <<<"$out" | sort -u | wc -l | tr -d ' ')"
+  check "客户端地址传给网关" 2 "$(grep -o '"from":"127.0.0.1"' <<<"$out" | wc -l | tr -d ' ')"
+  check "presign 直传:40 MB 放行" 200 "$(status_of "$(req PUT /content/big $((MB * 40)))")"
+  check "HTTP 跳到 HTTPS" "301 https://127.0.0.1/x?y=1" "$(gw_curl -o /dev/null -w '%{http_code} %{redirect_url}' 'http://127.0.0.1:81/x?y=1')"
+}
+
 suite "$STACK/baserust/nginx.conf" 404
 suite "$STACK/deploy/nginx.conf" web
+outer_example
 
 echo
 if [ "$fails" -gt 0 ]; then echo "❌ $fails 项不通过"; exit 1; fi

@@ -478,6 +478,7 @@ docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml logs
 
 nginx 只服 HTTP,缺省监听 `127.0.0.1:8080`(80 / 443 留给外层代理)。HTTPS 和域名由前面的 1Panel / LB 负责:把域名反代到 `http://127.0.0.1:<端口>`,
 网站配置里加 `client_max_body_size 50m;`(浏览器直传文件到 `/content/` 的上限;经 API 上传的,本项目的 nginx 放到 12 MB、后端单个文件收到 10 MB)。
+**反代要走上游组,别直接写地址**,见下面[「外层到网关用长连接」](#外层到网关用长连接)。
 后端 cookie 带 `Secure`,**必须经 HTTPS 访问才能登录**。
 HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响应头(防嵌入、nosniff、CSP 等)nginx 已经加了。
 
@@ -500,6 +501,21 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 出现成片的 429 先核对上面的代理层数,再考虑调大 `RATE_LIMIT_PER_SEC` / `RATE_LIMIT_BURST`。
 
 部署前想先验证:`ssh -L <本机端口>:127.0.0.1:<端口> <服务器>`,然后本机浏览器打开 `http://localhost:<本机端口>/health`。
+
+### 外层到网关用长连接
+
+外层直接反代到 `http://127.0.0.1:<端口>`(1Panel 的「反向代理」缺省就是)时,每个请求都新建一条到网关的连接,用过的端口要等 60 秒才能再用。
+访问一密端口就用光,外层成片回 502。写成 `upstream` 组才会复用连接。实测(Docker 29 + 1Panel 的 OpenResty,64 并发取一个小文件):
+直接反代起初每秒 2700 次,十来秒后掉到几百次、大部分是 502;走上游组每秒 1–2 万次,没有错误。
+
+- **1Panel**:在网站的「负载均衡」里建一个(名字如 `shop_gateway`,节点填 `127.0.0.1:<端口>`),再把「反向代理」的后端地址改成
+  `http://shop_gateway`。OpenResty / nginx 1.29.7 起写成组就会复用;更老的,在负载均衡的配置文件里加一行 `keepalive 64;`。
+  「反向代理」里还有两个缓存开关:
+  - 「浏览器缓存」选**不修改**。打开它会改写静态资源的 `Cache-Control`,本来能在浏览器里存一年的文件,过一会儿就要重新取;
+  - 「服务器缓存」**不能开**。它忽略接口的 `Cache-Control` 和 `Set-Cookie`,缓存的键里也没有登录态,会把一个人的数据发给另一个人。
+- **手写的 nginx**:照 [`deploy/prod/outer-nginx.conf.example`](../../deploy/prod/outer-nginx.conf.example)。
+- 每台服务器手工改一次,不用重新部署;代理层数没变,`TRUSTED_PROXY_HOPS` 不用动。
+- 暂时改不了外层的,先在服务器上设 `net.ipv4.tcp_tw_reuse=1`(sysctl):端口不会再用光,稳在每秒 3000 次左右。
 
 ## 外部监控
 
