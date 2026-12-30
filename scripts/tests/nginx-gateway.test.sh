@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 网关配置(baserust/nginx.conf、deploy/nginx.conf)的回归测试:真起一个 nginx,后面接桩上游,
-# 查四件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么、换了后端容器后多久跟上。
+# 查这几件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么、到 MinIO 的连接复不复用、什么压缩、
+# 换了后端容器后多久跟上。
 #   bash scripts/tests/nginx-gateway.test.sh        (要 docker;Git Bash 也行)
 #   NGINX_IMAGE=nginx:<版本> …                      换 nginx 版本(缺省取 baserust/docker-compose.prod.yml 里钉的那个)
 #
@@ -45,14 +46,18 @@ start_nginx() { # $1=容器名 $2=配置文件;其余 = docker create 的参数�
   echo "$id"
 }
 
-# 桩上游:应答里带上自己是谁、收到的请求体多大;/api/v1/backend-413 模拟后端自己拒绝过大的上传。
+# 桩上游:应答里带上自己是谁、收到的请求体多大、是第几条连接;/api/v1/backend-413 模拟后端自己拒绝过大的上传。
 stub_conf() { # $1=角色
+  local long
+  long="$(printf '%2000s' '' | tr ' ' x)"
   cat >"$WORK/stub-$1.conf" <<EOF
 events {}
 http {
     client_max_body_size 0;
     server {
         listen 8080; listen 3000; listen 9000;
+        location = /api/v1/long.json { default_type application/json; return 200 '{"text":"$long"}'; }
+        location = /api/v1/events { default_type text/event-stream; return 200 'data: $long'; }
         # 就绪检查:容器里有 /tmp/down 就回 503(模拟数据库挂了)
         location = /readyz {
             default_type application/json;
@@ -65,7 +70,7 @@ http {
         }
         location / {
             default_type application/json;
-            return 200 '{"who":"$1","port":"\$server_port","len":"\$content_length"}';
+            return 200 '{"who":"$1","port":"\$server_port","len":"\$content_length","connection":"\$connection"}';
         }
     }
 }
@@ -91,6 +96,7 @@ type_of() { sed -n '1s/^[0-9]* //p' <<<"$1"; }
 body_of() { sed -n '2p' <<<"$1"; }
 who_of() { body_of "$1" | sed -n 's/.*"who":"\([a-z]*\)".*/\1/p'; }
 len_of() { body_of "$1" | sed -n 's/.*"len":"\([0-9]*\)".*/\1/p'; }
+gw_curl() { docker exec "$GW" curl -s "$@"; }
 
 MB=$((1024 * 1024))
 TOO_LARGE='{"code":"payload_too_large","error":"Payload too large"}'
@@ -151,6 +157,18 @@ suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = �
   check "presign 直传:60 MB 被 nginx 拒,统一错误体" "413 $TOO_LARGE" "$(status_of "$out") $(body_of "$out")"
   out="$(req POST /api/v1/backend-413 1024)"
   check "后端自己回的 413 原样透传" '413 {"code":"payload_too_large","error":"from backend"}' "$(status_of "$out") $(body_of "$out")"
+
+  echo "  -- 到 MinIO 的长连接"
+  # 两个地址写在一条 curl 里:同一条客户端连接 = 同一个工作进程(空闲连接是每个工作进程各存各的)
+  check "连着取两个文件,用的是同一条到 MinIO 的连接" 1 \
+    "$(gw_curl http://127.0.0.1/content/a http://127.0.0.1/content/b | grep -o '"connection":"[0-9]*"' | sort -u | wc -l | tr -d ' ')"
+
+  echo "  -- 压缩"
+  encoding_of() { gw_curl -o /dev/null -D - "$@" | tr -d '\r' | sed -n 's/^Content-Encoding: //p'; }
+  check "JSON:HTTP/1.1 压" gzip "$(encoding_of -H 'Accept-Encoding: gzip' http://127.0.0.1/api/v1/long.json)"
+  check "JSON:外层用 HTTP/1.0 连进来也压" gzip "$(encoding_of --http1.0 -H 'Accept-Encoding: gzip' http://127.0.0.1/api/v1/long.json)"
+  check "JSON:没说要压缩就不压" "" "$(encoding_of --http1.0 http://127.0.0.1/api/v1/long.json)"
+  check "事件流不压(1.1 和 1.0)" "" "$(encoding_of -H 'Accept-Encoding: gzip' http://127.0.0.1/api/v1/events)$(encoding_of --http1.0 -H 'Accept-Encoding: gzip' http://127.0.0.1/api/v1/events)"
 
   echo "  -- 就绪入口(给外部监控)"
   out="$(req GET /ready 0)"
