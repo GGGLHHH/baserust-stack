@@ -65,7 +65,12 @@ fi
 # ── 校验备份 ───────────────────────────────────────────
 step "校验 $SRC"
 [ ! -f "$SRC/VERSION" ] || sed -n 's/^/  /p' "$SRC/VERSION"
-if [ -f "$SRC/SHA256SUMS" ]; then (cd "$SRC" && sha256sum --quiet -c SHA256SUMS) || die "校验和不对:备份损坏或没传完整"; fi
+checked="✓ 完整"
+if [ -f "$SRC/SHA256SUMS" ]; then
+  (cd "$SRC" && sha256sum --quiet -c SHA256SUMS) || die "校验和不对:备份损坏或没传完整"
+else
+  checked="⚠️ 没有 SHA256SUMS,没法确认文件没坏:zstd 压的导出坏了几个字节,恢复时不一定报错"
+fi
 if [ -n "$DB" ]; then
   for f in db.dump counts.txt; do [ -s "$SRC/$f" ] || die "备份不完整:缺 $f"; done
 fi
@@ -78,7 +83,7 @@ need_kb=0
 [ -z "$FILES" ] || need_kb=$((need_kb + $(du -sk "$FILES_SRC" | cut -f1)))
 free_kb="$(df -Pk data | awk 'NR == 2 { print $4 }')"
 [ "$free_kb" -gt "$need_kb" ] || die "空间不够:恢复时新旧两份数据同时在,要约 $((need_kb / 1024)) MB,只有 $((free_kb / 1024)) MB"
-echo "  ✓ 完整"
+echo "  $checked"
 
 echo
 what=数据库和文件; [ -n "$DB" ] || what=文件; [ -n "$FILES" ] || what=数据库

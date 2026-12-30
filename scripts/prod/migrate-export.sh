@@ -54,7 +54,10 @@ trap 'rm -rf "$WORK"' EXIT
 
 step "导出数据库 $PGD"
 "${COMPOSE[@]}" up -d --wait pg
-"${COMPOSE[@]}" exec -T pg pg_dump -U "$PGU" -d "$PGD" -Fc > "$WORK/db.dump"
+# 站已经停了,导得越快越好:zstd 比缺省的 gzip 快一倍多。旧服务器上的 pg_dump 可能太老、不认它,先拿只导结构试一次
+zstd=(--compress=zstd)
+"${COMPOSE[@]}" exec -T pg pg_dump -U "$PGU" -d "$PGD" -Fc -s "${zstd[@]}" </dev/null >/dev/null 2>&1 || zstd=()
+"${COMPOSE[@]}" exec -T pg pg_dump -U "$PGU" -d "$PGD" -Fc ${zstd[@]+"${zstd[@]}"} > "$WORK/db.dump"
 # 各表精确行数:导入后逐表核对。
 "${COMPOSE[@]}" exec -T pg psql -U "$PGU" -d "$PGD" -At -v ON_ERROR_STOP=1 > "$WORK/counts.txt" <<'SQL'
 select format('select %L, count(*) from %I.%I', table_schema || '.' || table_name, table_schema, table_name)

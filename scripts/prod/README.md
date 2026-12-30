@@ -244,7 +244,8 @@ bash rollback.sh                 # 退回上一版(镜像和配置都在服务�
 | `BACKUP_KEEP` | `7` | 留最近几份。日常备份、升级前的备份分开算 |
 | `BACKUP_TIME` | `03:30` | 每天几点;`off` = 不装定时任务(已经装了的会卸掉) |
 
-- 每份一个目录:`db.dump`(整库)、`counts.txt`(同一时刻各表的行数)、`minio/`(全部文件)、校验和、当时的 `VERSION`。
+- 每份一个目录:`db.dump`(整库,zstd 压缩;以前 gzip 的备份照样能恢复)、`counts.txt`(同一时刻各表的行数)、`minio/`(全部文件)、校验和、当时的 `VERSION`。
+  往别处拷要拷整个目录:少了校验和 `SHA256SUMS`,恢复时查不出 `db.dump` 有没有坏(gzip 的导出自己带校验,zstd 的不带)。
   没变的文件和上一份备份是同一份(硬链接),留 7 份不会占 7 倍空间;每份都能单独恢复、单独删。
 - 定时任务是 systemd timer:`systemctl list-timers | grep backup` 看下次什么时候跑,`journalctl -u <项目名>-backup` 看结果,
   `systemctl --failed` 看有没有失败。关机错过的那次,开机后补跑。没有 systemd 的机器用 `/etc/cron.d`。

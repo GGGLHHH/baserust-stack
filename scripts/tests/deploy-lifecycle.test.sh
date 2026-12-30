@@ -254,6 +254,7 @@ put gone.txt bye
 run 0 bash "$D/backup.sh"
 first="$(last_backup "$DAILY")"
 check "文件也备份了" yes "$(exists "$BK/$first/minio/content/keep.txt/xl.meta")"
+check "导出用 zstd 压" zstd "$("${COMPOSE[@]}" exec -T pg pg_restore -l <"$BK/$first/db.dump" | sed -n 's/^; *Compression: //p')"
 check "备份目录只给 root 进" 700 "$(stat -c %a "$BK")"
 mc 'mc rm -q l/content/gone.txt >/dev/null'
 put new.txt new
@@ -306,10 +307,11 @@ run 0 bash "$D/restore.sh" --list
 check "能列出备份" yes "$(out_has "$good")"
 cp -a "$good" "$WORK/gzip"   # 以前的备份:pg_dump 缺省的 gzip
 "${COMPOSE[@]}" exec -T pg sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' >"$WORK/gzip/db.dump" </dev/null
-(cd "$WORK/gzip" && sha256sum db.dump counts.txt minio.list >SHA256SUMS)
+rm "$WORK/gzip/SHA256SUMS"
 sql "truncate app.widgets" >/dev/null
 run 0 env RESTORE_JOBS=1 bash "$D/restore.sh" "$WORK/gzip" --yes --db-only
 check "以前 gzip 压的备份照样能恢复(单线程)" "2 v1 v1" "$(sql 'select count(*) from app.widgets') $(running)"
+check "没有校验和的备份:提醒没法确认文件没坏" yes "$(out_has '没有 SHA256SUMS')"
 
 echo "▶ 6. 缺镜像的包、起不来的版本"
 make_pkg vmissing nosuchtag
