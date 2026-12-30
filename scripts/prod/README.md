@@ -512,6 +512,10 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 pg 缺省不设上限。数据量上来、机器内存富余时在 `.env.prod` 里调 `PG_SHARED_BUFFERS`(一般给内存的 1/4,同时把 `PG_SHM_SIZE` 调到比它大)、
 `PG_EFFECTIVE_CACHE_SIZE`;别的参数用 `PG_EXTRA_ARGS`。超过 1 秒的 SQL 记在 pg 的日志里(`PG_LOG_MIN_DURATION`)。
 
+网关的上限(`NGINX_MEM_LIMIT`,缺省 320 MB)里,静态资源的缓存(内存盘)最多占 64 MB,另外每个 CPU 核约占 4 MB:超过 64 核的机器把它调大。
+前端静态资源(没压缩的)加起来超过 10 MB 的项目(底座 2.6 MB)还要调大内存盘,否则有人短时间内把全部文件取一遍就能塞满它,那几秒里别人取没存过的文件
+会断在一半:在 `compose.project.yml` 里给 `nginx` 写 `tmpfs: ["/var/cache/nginx/assets:size=128m"]`,`NGINX_MEM_LIMIT` 也多给 64 MB(`384m`)。
+
 ## 数据迁移(旧服务器 → 新服务器)
 
 前提:新服务器已经用部署包部署好(项目名相同)。脚本在本机 `prod/` 下(`migrate-export.sh` / `migrate-import.sh`)。

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 网关配置(baserust/nginx.conf、deploy/nginx.conf)的回归测试:真起一个 nginx,后面接桩上游,
-# 查这几件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么、到 MinIO 的连接复不复用、什么压缩、
+# 查这几件事 —— 请求按前缀分到哪个上游、请求体上限、超限时回什么、到 MinIO 的连接复不复用、什么压缩、静态资源存在网关对不对、
 # 换了后端容器后多久跟上。
 #   bash scripts/tests/nginx-gateway.test.sh        (要 docker;Git Bash 也行)
 #   NGINX_IMAGE=nginx:<版本> …                      换 nginx 版本(缺省取 baserust/docker-compose.prod.yml 里钉的那个)
@@ -8,7 +8,8 @@
 # 开发环境和 e2e 都不经 nginx(vite 代理直连后端、单进程内嵌 idm),这一层配错了只有生产才看得到:
 #   - 经 API 的上传(头像、/contents/upload)后端收到 10 MiB,nginx 默认只放 1 MB —— 不放开就被这一层拦掉;
 #   - nginx 自己拒掉的请求也要回统一错误体 {code,error},前端不用另认一套 HTML 错误页;
-#   - idm 的路由(三组 /auth/ 前缀、/admin/platform/)要分到 idm,别的 /api/ 到 app,/health 到 app。
+#   - idm 的路由(三组 /auth/ 前缀、/admin/platform/)要分到 idm,别的 /api/ 到 app,/health 到 app;
+#   - 静态资源只有这一层存着,存错了(把页面、404、别人的那份压缩发出去)后端和前端的测试都看不到。
 # 容器、网络都以 brs-nginx-test-<进程号> 开头,结束时(含失败)按 ID 删掉。
 set -euo pipefail
 
@@ -47,6 +48,8 @@ start_nginx() { # $1=容器名 $2=配置文件;其余 = docker create 的参数�
 }
 
 # 桩上游:应答里带上自己是谁、收到的请求体多大、是第几条连接;/api/v1/backend-413 模拟后端自己拒绝过大的上传。
+# /assets/ 照前端的样子:成功的都标 immutable(渲染出来的页面也一样),找不到的不标;请求认得的编码时才回 Vary。
+# 应答里的编号每个请求都不同:两次拿到同一个编号 = 第二次没到上游。编号后面是上游收到的 Accept-Encoding。
 stub_conf() { # $1=角色
   local long
   long="$(printf '%2000s' '' | tr ' ' x)"
@@ -54,10 +57,35 @@ stub_conf() { # $1=角色
 events {}
 http {
     client_max_body_size 0;
+    map \$http_accept_encoding \$vary { default ""; ~br|gzip Accept-Encoding; }
     server {
         listen 8080; listen 3000; listen 9000;
         location = /api/v1/long.json { default_type application/json; return 200 '{"text":"$long"}'; }
         location = /api/v1/events { default_type text/event-stream; return 200 'data: $long'; }
+        location ~ ^/assets/.*\.js\$ {
+            default_type text/javascript;
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            add_header Vary \$vary;
+            return 200 '\$request_id \$http_accept_encoding';
+        }
+        location = /assets/page {
+            default_type "text/html; charset=utf-8";
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            return 200 '\$request_id';
+        }
+        location = /assets/by-cookie.js {
+            default_type text/javascript;
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            add_header Vary Cookie;
+            return 200 '\$request_id';
+        }
+        location = /assets/big.js {
+            default_type text/javascript;
+            add_header Cache-Control "public, max-age=31536000, immutable";
+            add_header X-Request \$request_id;
+            alias /tmp/big;
+        }
+        location /assets/ { return 404 '\$request_id'; }
         # 就绪检查:容器里有 /tmp/down 就回 503(模拟数据库挂了)
         location = /readyz {
             default_type application/json;
@@ -97,12 +125,19 @@ body_of() { sed -n '2p' <<<"$1"; }
 who_of() { body_of "$1" | sed -n 's/.*"who":"\([a-z]*\)".*/\1/p'; }
 len_of() { body_of "$1" | sed -n 's/.*"len":"\([0-9]*\)".*/\1/p'; }
 gw_curl() { docker exec "$GW" curl -s "$@"; }
+same() { if [ "$1" = "$2" ]; then echo same; else echo different; fi; }
+security_headers() { tr -d '\r' | grep -E '^(Content-Security-Policy|X-|Referrer-Policy|Permissions-Policy)' | sort; }
 
 MB=$((1024 * 1024))
 TOO_LARGE='{"code":"payload_too_large","error":"Payload too large"}'
 
+# 静态资源的缓存放在内存盘上:照生产叠加层里写的挂,路径要和 nginx.conf 里的对得上
+CACHE_PATH="$(sed -n 's/^ *proxy_cache_path \([^ ]*\) .*keys_zone=assets:.*/\1/p' "$STACK/deploy/nginx.conf")"
+cache_mount() { sed -n "s#^ *- \($CACHE_PATH:size=.*\)#\1#p" "$STACK/$1"; }
+
 suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = 没有前端)
-  local conf="$1" root_expect="$2" out c
+  local conf="$1" root_expect="$2" out c mount=()
+  [ "$root_expect" != web ] || mount=(--tmpfs "$(cache_mount deploy/prod/compose.web.yml)")
   echo "▶ ${conf#"$STACK"/}"
   NET="$PREFIX-net"
   docker network create "$NET" >/dev/null
@@ -110,7 +145,7 @@ suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = �
     CONTAINERS+=("$(start_nginx "$PREFIX-$role" "$(stub_conf "$role")" --network-alias "$role")")
   done
   # --dns 指到不通的地址:容器名查不到时 Docker DNS 往外问不到,回 SERVFAIL(最后一节要用)。容器名照常能解析。
-  GW="$(start_nginx "$PREFIX-gw" "$conf" --dns 127.0.0.1)"
+  GW="$(start_nginx "$PREFIX-gw" "$conf" --dns 127.0.0.1 ${mount[@]+"${mount[@]}"})"
   CONTAINERS+=("$GW")
   # 等网关能把请求转到上游(upstream 的 resolve 要等第一次 DNS 解析)
   for _ in $(seq 1 50); do
@@ -169,6 +204,34 @@ suite() { # $1=配置文件 $2=「/」该到哪(web = 转给前端容器;404 = �
   check "JSON:外层用 HTTP/1.0 连进来也压" gzip "$(encoding_of --http1.0 -H 'Accept-Encoding: gzip' http://127.0.0.1/api/v1/long.json)"
   check "JSON:没说要压缩就不压" "" "$(encoding_of --http1.0 http://127.0.0.1/api/v1/long.json)"
   check "事件流不压(1.1 和 1.0)" "" "$(encoding_of -H 'Accept-Encoding: gzip' http://127.0.0.1/api/v1/events)$(encoding_of --http1.0 -H 'Accept-Encoding: gzip' http://127.0.0.1/api/v1/events)"
+
+  if [ "$root_expect" = web ]; then
+    echo "  -- 静态资源存在网关"
+    asset() { gw_curl -H "Accept-Encoding: $2" "http://127.0.0.1$1"; }
+    stored() { same "$(asset "$1" br)" "$(asset "$1" br)"; }
+    check "缓存在内存盘上(生产、开发两份 compose 挂的一样)" "tmpfs $(cache_mount deploy/prod/compose.web.yml)" \
+      "$(docker exec "$GW" df "$CACHE_PATH" | awk 'NR == 2 { print $1 }') $(cache_mount deploy/baserust.override.yml)"
+    out="$(asset /assets/a.js '')"   # 先来一个不要压缩的(curl、监控)
+    c="$(asset /assets/a.js 'gzip, br')"
+    check "要压缩的拿到自己那份,不是前一个人的;前端收到的是归好的编码" "different br" "$(same "$out" "$c") ${c#* }"
+    check "第二次取:网关直接给,不到前端" same "$(same "$c" "$(asset /assets/a.js 'gzip, br')")"
+    check "带参数(?v=2)也是同一份,绕不过去" same "$(same "$c" "$(asset '/assets/a.js?v=2' 'gzip, br')")"
+    check "换着花样写 Accept-Encoding 也是同一份,存不出新的来" "same same" \
+      "$(same "$c" "$(asset /assets/a.js 'zstd,br , x-1')") $(same "$out" "$(asset /assets/a.js 'gzip;q=1, x-2')")"
+    check "不要压缩的那份也还在,没被顶掉" same "$(same "$out" "$(asset /assets/a.js '')")"
+    check "写法不规矩的地址不存(Node 把 x\\..\\a.js 当成 a.js)" different "$(stored /assets/x%5C..%5Ca.js)"
+    check "页面(text/html)不存,哪怕标了 immutable" different "$(stored /assets/page)"
+    check "随 Cookie 变的不存" different "$(stored /assets/by-cookie.js)"
+    check "404 不存" different "$(stored /assets/gone.css)"
+    docker exec "$PREFIX-web" sh -c 'head -c 1000000 /dev/zero >/tmp/big'
+    request_of() { gw_curl -o /dev/null -D - -w '%{size_download}' "http://127.0.0.1$1" | tr -d '\r' | sed -n -e 's/^X-Request: //p' -e '$p' | tr '\n' ' '; }
+    out="$(request_of /assets/big.js)"
+    check "1 MB 以上的不存,完整给出去" "different 1000000" "$(same "$out" "$(request_of /assets/big.js)") $(cut -d' ' -f2 <<<"$out")"
+    check "/assets 不会被网关跳转到 /assets/" "200 web" "$(status_of "$(req GET /assets 0)") $(who_of "$(req GET /assets 0)")"
+    out="$(gw_curl -o /dev/null -D - http://127.0.0.1/ | security_headers)"
+    check "五个安全响应头和首页一样" "5 same" \
+      "$(wc -l <<<"$out" | tr -d ' ') $(same "$out" "$(gw_curl -o /dev/null -D - http://127.0.0.1/assets/a.js | security_headers)")"
+  fi
 
   echo "  -- 就绪入口(给外部监控)"
   out="$(req GET /ready 0)"

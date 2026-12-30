@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deploy/nginx.conf 应当 = baserust/nginx.conf + 「location / → web」+ 前端的 upstream(web_upstream)。
+# deploy/nginx.conf 应当 = baserust/nginx.conf + 「location / → web」+ 前端的 upstream(web_upstream)和静态资源缓存。
 # 去掉两边各自的 location / 块、deploy 版的头注释和它「仅 baserust-stack」的标记段后逐行比较,不一致就退出 1。
 set -euo pipefail
 cd "$(dirname "$0")/.."
