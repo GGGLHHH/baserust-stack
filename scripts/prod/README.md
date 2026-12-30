@@ -284,6 +284,16 @@ bash restore.sh /opt/<项目名>-backup/<时间>              # 库 + 文件;--d
 
 备份比现在的程序旧:启动时自动跑迁移补上。备份比程序新(先回滚了程序):先部署备份里 `VERSION` 写的那一版。
 
+**不经过 `restore.sh`、自己只导数据**(`pg_restore --data-only`,比如换库、只挪一个 schema):计数和汇总会变成两倍 —— 导入原表时触发器数了
+一遍,汇总表自己的行又导进来一遍,多半不报错,列表总数和页数从此都是错的。导的时候加 `--disable-triggers`(要超级用户);已经导了就用超级用户
+或各 schema 的 owner 账号重算一遍(挡住写入到算完为止,读不受影响):
+
+```sql
+select app.track_visible_rows('app.widgets');      -- 项目自己登记过的表也各来一次
+select search.recount_account_tallies(), search.recount_auth_events();
+select ops.recount_day_rollups(), ops.recount_log_hours();
+```
+
 恢复库时几路一起跑:CPU 核数的一半,最多 4 路,不到 4 核就是单线程。几路一起跑时另起一个一次性容器去读备份目录。`RESTORE_JOBS=<几路>` 自己定,
 `RESTORE_JOBS=1` 是单线程、不另起容器。
 
