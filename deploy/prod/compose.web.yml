@@ -34,3 +34,6 @@ services:
   nginx:
     depends_on:
       web: { condition: service_healthy }
+    # 前端静态资源的缓存(nginx.conf 的 proxy_cache_path)放内存盘,算在容器的内存上限(NGINX_MEM_LIMIT)里
+    tmpfs:
+      - /var/cache/nginx/assets:size=64m

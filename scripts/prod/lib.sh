@@ -74,6 +74,14 @@ start_pg() {
   "${COMPOSE[@]}" logs --tail=50 pg; die "数据库起不来"
 }
 
+# 恢复导出文件时同时跑几路:一半的核(网站还在跑),最多 4 路,再多不会更快。RESTORE_JOBS=<几路> 自己定。
+restore_jobs() {
+  local jobs="${RESTORE_JOBS:-}" half=$(($(nproc) / 2))
+  [ -n "$jobs" ] || jobs=$((half < 1 ? 1 : half > 4 ? 4 : half))
+  [[ "$jobs" =~ ^[1-9][0-9]*$ ]] || die "RESTORE_JOBS 要是正整数:$jobs"
+  echo "$jobs"
+}
+
 # 以超级用户跑标准输入里的 SQL,每行一条结果,出错即停。$1=库名(缺省 POSTGRES_DB)
 # shellcheck disable=SC2120  # 参数由 restore.sh 传
 pg_sql() {
@@ -179,6 +187,108 @@ finish_release() {
   done
 }
 
+# ── 迁移 ───────────────────────────────────────────────
+# 某一版的 migrate 镜像。$1=配置目录
+migrate_image() { release_images "$1" | grep "^$NAME-migrate:"; }
+
+# 某个 migrate 镜像里有哪些迁移(migrations/<schema>/<编号>_*.up.sql),每行「<schema> <编号>」。$1=镜像
+known_migrations() {
+  docker run --rm --network none --entrypoint sh "$1" -c 'cd migrations && ls -d */*.up.sql' \
+    | sed -E 's#^([^/]+)/0*([0-9]+)_.*#\1 \2#' | sort -u
+}
+
+# 库里已经执行过的(各 schema 的 _sqlx_migrations),写法同上,编号从大到小;还没建表的 schema 什么都不输出。$1=schema
+applied_migrations() {
+  local role
+  role="$(env_of "$(tr '[:lower:]' '[:upper:]' <<<"$1")_DB_USER")"; role="${role:-$1}"
+  echo "select format('select %L || version from %I._sqlx_migrations order by version desc', '$1 ', '$role') where to_regclass(format('%I._sqlx_migrations', '$role')) is not null \\gexec" | pg_sql
+}
+
+# 上次部署跑到一半断开的话(SSH 断了、按了 Ctrl-C),它的迁移容器可能还在跑:等它结束,别在它跑到一半时备份、再起一个。
+wait_for_running_migration() {
+  local id
+  for id in $(docker ps -q --filter "label=com.docker.compose.project=$NAME" --filter label=com.docker.compose.service=migrate); do
+    echo "  上次的迁移还在跑,等它结束(看进度:docker logs -f $id)"
+    docker wait "$id" >/dev/null 2>&1 || true
+  done
+}
+
+# 可能在写库的容器(id):app、idm,和底座以外的(项目钩子的服务,包括上一版有、这一版已经去掉的)。
+database_writers() {
+  local others id service
+  others="$(docker compose -p "$NAME" -f docker-compose.prod.yml -f compose.web.yml config --services | grep -vxE 'app|idm')"
+  docker ps --filter "label=com.docker.compose.project=$NAME" --filter label=com.docker.compose.oneoff=False \
+    --format '{{.ID}} {{.Label "com.docker.compose.service"}}' | while read -r id service; do
+    grep -qxF "$service" <<<"$others" || echo "$id"
+  done
+}
+
+# 迁移跑着的时候隔一会儿说一声;有人占着锁(开着的 psql、正在导出的备份)就说出是谁 —— 迁移会一直等,不说的话看着像卡死了。
+# 只看迁移自己在等谁(按迁移容器的地址认):反过来别人在等迁移时(正好赶上每日备份),不能叫人去断迁移。
+report_migration_progress() {
+  local started=$SECONDS migration
+  while sleep "${DEPLOY_PROGRESS_SECONDS:-60}" >/dev/null 2>&1 && kill -0 $$ 2>/dev/null; do
+    echo "  … 迁移跑了 $((SECONDS - started)) 秒"
+    migration="$(docker ps -q --filter "label=com.docker.compose.project=$NAME" --filter label=com.docker.compose.service=migrate \
+      | xargs -r docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' 2>/dev/null | xargs || true)"
+    [[ "$migration" =~ ^[0-9.\ ]+$ ]] || continue
+    { echo "\\set migration '$migration'"; cat <<'SQL'; } | pg_sql 2>/dev/null || true
+select format('    在等别人放开锁:pid %s(%s,%s 起的事务)%s。确认能断就执行 select pg_terminate_backend(%s)', holder.pid,
+              coalesce(nullif(holder.application_name, ''), holder.usename), to_char(holder.xact_start, 'HH24:MI:SS'),
+              left(regexp_replace(holder.query, '\s+', ' ', 'g'), 80), holder.pid)
+from pg_stat_activity waiting
+cross join lateral unnest(pg_blocking_pids(waiting.pid)) as blocker (pid)
+join pg_stat_activity holder on holder.pid = blocker.pid
+where waiting.datname = current_database() and waiting.client_addr = any (string_to_array(:'migration', ' ')::inet[]);
+SQL
+  done
+}
+
+# 有没执行过的迁移就先停掉写库的服务、单独跑完,再起服务。没有就什么都不做,不多停。
+#
+# 不留给后面的 up 去跑:它等几分钟就算失败,而数据多时光建索引就可能超过。超时之后迁移自己会接着跑完,可等着它的 app、nginx
+# 没人再启动,网站就一直停着。要停写库的服务:迁移一条一条提交,跑到一半时的结构新旧两版都认不得。
+#
+# 失败时不去把旧容器起回来:这时新的配置、密钥、数据库密码都已经装上了,旧容器连不上库,或者内存里是一份、文件是另一份。
+# 停着、说清楚,由 rollback.sh 整套换回去。
+run_pending_migrations() {
+  local image known schema applied now writers interrupted='' progress left
+  wait_for_running_migration
+  image="$(migrate_image .)" || die "这一版的 compose 里没有 migrate 镜像"
+  known="$(known_migrations "$image")" || die "读不出这一版的迁移列表"
+  all_applied() { for schema in $(cut -d' ' -f1 <<<"$known" | sort -u); do applied_migrations "$schema" || exit 1; done | sort; }
+  pending() { comm -23 <(echo "$known") <(echo "$1"); }   # $1=已经执行过的
+  applied="$(all_applied)" || die "读不出已执行的迁移"
+  [ -n "$(pending "$applied")" ] || return 0
+
+  writers="$(database_writers)" || die "看不出哪些服务在跑"
+  trap 'interrupted=1' INT   # 按了 Ctrl-C 也走到下面把话说清楚
+  if [ -z "$writers" ]; then
+    step "跑 $(pending "$applied" | wc -l) 条新迁移(别断开)"
+  else
+    step "跑 $(pending "$applied" | wc -l) 条新迁移(写库的服务先停掉,网站从现在起不能访问;数据多时要几分钟,别断开)"
+    # shellcheck disable=SC2086  # 容器 id 不含空白
+    docker stop $writers >/dev/null || die "停服务时出错或者被打断了,网站可能已经停了。迁移还没开始:重新执行一次刚才的命令,会接着往下走。${START_FAILED_HINT:-}"
+  fi
+  report_migration_progress &
+  progress=$!
+  if "${COMPOSE[@]}" run --rm --no-deps -T migrate 2>&1 | sed 's/^/  /'; then left=0; else left=1; fi
+  kill "$progress" 2>/dev/null || true
+  wait "$progress" 2>/dev/null || true
+  trap - INT
+  [ "$left" != 0 ] || return 0
+
+  wait_for_running_migration
+  now="$(all_applied)" || die "迁移没跑完,也读不出执行了几条。网站现在停着。${START_FAILED_HINT:-}"
+  left="$(pending "$now")"
+  [ -n "$left" ] || return 0   # 中断的只是这一头,容器自己跑完了
+  left="执行了 $(comm -13 <(echo "$applied") <(echo "$now") | wc -l) 条,还差 $(wc -l <<<"$left") 条"
+  if [ -n "$interrupted" ]; then
+    die "迁移被中断了:$left。网站现在停着。重新执行一次刚才的命令,会从没执行的那条接着跑。${START_FAILED_HINT:-}"
+  fi
+  die "迁移失败(上面是报错):$left。网站现在停着。修好迁移重新打包部署,会从没执行的那条接着跑。${START_FAILED_HINT:-}"
+}
+
 # ── 起服务 ─────────────────────────────────────────────
 # 库是不是多租户之前的结构(idm 里有账号表、还没有成员关系表)。看结构,不看 search 读模型是不是空的 ——
 # 服务一起来投影器就会往成员索引写行(有人注册、seed 加成员),「空表」判据就失效了。
@@ -229,15 +339,19 @@ mount_stamps() {
   echo "idm $(cat keys/prod-ed25519.pem keys/prod-ed25519.pub.pem seed.prod.toml | sha256sum | cut -d' ' -f1)"
 }
 
+# 等多久算起不来(秒)。迁移不算在里面,它单独跑。
+WAIT_SECONDS="${DEPLOY_WAIT_SECONDS:-300}"
+# 部署、恢复、回滚开头就查:等迁移跑完才发现写错,网站已经停了。
+check_wait_seconds() { [[ "$WAIT_SECONDS" =~ ^[1-9][0-9]{0,4}$ ]] || die "DEPLOY_WAIT_SECONDS 要是 1 到 99999 的整数:$WAIT_SECONDS"; }
 up_or_die() {
-  "${COMPOSE[@]}" up -d --remove-orphans --wait --wait-timeout 300 "$@" && return 0
+  "${COMPOSE[@]}" up -d --remove-orphans --wait --wait-timeout "$WAIT_SECONDS" "$@" && return 0
   "${COMPOSE[@]}" ps -a
   # shellcheck disable=SC2046  # 服务名不含空白
   "${COMPOSE[@]}" logs --tail=80 migrate app idm web nginx $(project_services 2>/dev/null) || true
   die "启动失败(上面是状态和日志)${START_FAILED_HINT:-}"
 }
 
-# 起整栈(迁移是一次性任务,app / idm 等它完成),等健康检查,回填读模型,最后经网关真的请求一遍。
+# 起整栈:先跑完新迁移,再起服务、等健康检查(up 里还会跑一遍 migrate,没有新的,一两秒),回填读模型,最后经网关真的请求一遍。
 start_stack() {
   local svc id stamps changed=() recreate=()
   declare -A before
@@ -250,6 +364,7 @@ start_stack() {
   # nginx 部署前就起不来(挂载指着已经不在的旧文件之类)时,up 只会把同一个容器再拉起来,要重建。正常停掉的(exited)不用
   case "$([ -z "$id" ] || docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null)" in ""|running|exited) ;; *) changed+=(nginx) ;; esac
 
+  run_pending_migrations
   step "启动全部服务,等健康检查"
   up_or_die
   # up 已经重建过的(镜像、环境变量也变了)挂的就是新内容,不用再来一次

@@ -3,13 +3,13 @@
 #
 # 检查 → 载入镜像(部署包旁边 images/ 下有的才载入,没有的沿用本机已有的)→ 升级时先备份一次数据库,有新迁移就在这份备份上
 # 试跑一遍(原来的服务还在跑,没通过就停在这里)→ 配置存进 DEPLOY_DIR/releases/<包名>/ 并装到 DEPLOY_DIR → 起数据库、把账号对齐到 .env
-# → up -d 并等全部健康检查通过、经网关请求一遍 → 装每日备份的定时任务、清掉多余的旧版本。
+# → 有新迁移就停 app / idm 跑完 → up -d 并等全部健康检查通过、经网关请求一遍 → 装每日备份的定时任务、清掉多余的旧版本。
 # 数据(DEPLOY_DIR/data 下的 postgres / minio / nats / redis)不会被动。出问题退回上一版:DEPLOY_DIR/rollback.sh。
 # compose 项目名取 .env 的 COMPOSE_PROJECT_NAME:同一台服务器上多个项目各用各的名字、端口和目录。
 #
 # 环境变量:DEPLOY_DIR(部署目录,缺省取 .env)、DEPLOY_SKIP_BACKUP=1(升级前不备份库,也就不试跑迁移)、
 #           DEPLOY_SKIP_REHEARSAL=1(不试跑迁移)、DEPLOY_REBUILD_SEARCH=1(强制回填 search 读模型)、
-#           DEPLOY_KEEP_RELEASES(留几版,缺省 3)
+#           DEPLOY_KEEP_RELEASES(留几版,缺省 3)、DEPLOY_WAIT_SECONDS(等服务健康多少秒,缺省 300;不含迁移)、RESTORE_JOBS(试跑时恢复备份同时跑几路,缺省一半的核、最多 4)
 [ -n "${BASH_VERSION:-}" ] || exec bash "$0" "$@"
 set -euo pipefail
 umask 077
@@ -23,6 +23,7 @@ TOOLS=(lib.sh backup.sh restore.sh rollback.sh)
 
 # ── 检查 ───────────────────────────────────────────────
 need_root_and_docker   # root:私钥和超管账号文件要改属主给容器用户 10001
+check_wait_seconds
 compose_ver="$(docker compose version --short 2>/dev/null)" || die "需要 docker compose v2(docker compose 插件)"
 IFS=. read -r cv_major cv_minor _ <<< "${compose_ver#v}"
 if [ "${cv_major:-0}" -lt 2 ] || { [ "${cv_major:-0}" -eq 2 ] && [ "${cv_minor:-0}" -lt 20 ]; }; then
@@ -66,21 +67,26 @@ require_images "$PKG_DIR" "这次要传的 images/ 没传全,或者跳过了中�
 # 在刚做的备份上把这一版的迁移先跑一遍:另起一套临时的 compose 项目(这一版的镜像、.env、建库脚本),自己的网络和数据卷,
 # 连不到现在的库,跑完就删。
 # 不直接先在现在的库里跑:迁移一条一条提交,断在半路,旧版就跑在半新半旧的结构上;全跑完到换上新程序之间,旧版也还在写。
-migrate_image() { release_images "$1" | grep "^$NAME-migrate:"; }   # $1=配置目录
 rehearse_migrations() ( # $1=备份目录。圆括号:在子 shell 里跑,换掉的目录、COMPOSE 不带出去
   need_kb="$(pg_sql <<<"select pg_database_size(current_database()) / 1024 * 2 + 102400")" || exit 1   # 数据 + 日志,加一个空库
   image="$(migrate_image "$PKG_DIR")" || exit 1
+  jobs="$(restore_jobs)" || exit 1
   cd "$PKG_DIR" || exit 1
   load_project
-  # 镜像名里有项目名,换了项目名要写死。运行参数不用 .env 里的(可能配了归档之类);内存不够时先杀它,别伤到正在跑的
+  # 镜像名里有项目名,换了项目名要写死。运行参数不用 .env 里的(可能配了归档之类):用完就删的库,不等落盘、少写日志。
+  # 内存不够时先杀它、抢 CPU 时让着别人,别伤到正在跑的
+  export REHEARSAL_BACKUP="$1"
   cat >compose.rehearsal.yml <<EOF
 services:
   migrate: { image: "$image" }
   pg:
-    command: postgres -c fsync=off
+    command: postgres -c fsync=off -c full_page_writes=off -c wal_level=minimal -c max_wal_senders=0
     restart: "no"
     oom_score_adj: 1000
-    volumes: ["rehearsal:/var/lib/postgresql/data"]
+    cpu_shares: 128
+    volumes:
+      - rehearsal:/var/lib/postgresql/data
+      - { type: bind, source: "\${REHEARSAL_BACKUP}", target: /backup, read_only: true }
 volumes: { rehearsal: {} }
 EOF
   chmod -R a+rX scripts/initdb   # pg 容器要读
@@ -93,10 +99,12 @@ EOF
   free_kb="$("${COMPOSE[@]}" exec -T pg df -Pk /var/lib/postgresql/data </dev/null | awk 'NR == 2 { print $4 }')"
   [ "$free_kb" -gt "$need_kb" ] || die "空间不够:要约 $((need_kb / 1024)) MB,docker 的数据盘只有 $((free_kb / 1024)) MB"
   "${COMPOSE[@]}" exec -T pg sh -c 'dropdb -U "$POSTGRES_USER" "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" -T template0 "$POSTGRES_DB" \
-    && exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-privileges --exit-on-error' <"$1/db.dump" || die "备份恢复不到临时库里"
+    && exec pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" -j "$1" --no-privileges --exit-on-error /backup/db.dump' sh "$jobs" </dev/null \
+    || die "备份恢复不到临时库里"
   prepare_roles
+  started=$SECONDS
   "${COMPOSE[@]}" run --rm --no-deps -T migrate 2>&1 | sed 's/^/  /' || die "迁移报错"
-  echo "  ✓ 通过"
+  echo "  ✓ 通过,用了 $((SECONDS - started)) 秒。正式跑的时候网站要停差不多这么久,再加十几秒重启"
 )
 
 # 动手之前就停下。为多租户升级停掉的 app / idm 起回来
@@ -134,6 +142,7 @@ if [ -f docker-compose.prod.yml ] && [ -f .env ]; then
       step "升级前备份数据库(迁移没有自动回退,出问题要靠这一份)"
       load_project
       start_pg
+      wait_for_running_migration
       stop_if_single_tenant
       new_dir="$(env_of BACKUP_DIR "$PKG_DIR/.env")"; new_keep="$(env_of BACKUP_KEEP "$PKG_DIR/.env")"
       BACKUP_DIR="${new_dir:-}" BACKUP_KEEP="${new_keep:-}" bash "$PKG_DIR/backup.sh" --dir "$DEPLOY_DIR" --db-only --tag before-deploy \

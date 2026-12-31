@@ -131,6 +131,8 @@ TRANSCODER_WORKERS=2
 - **第三方镜像**(redis 之类)写死**固定版本**:不写 tag 或写 `latest` 打包时会停下。build.sh 和底座的第三方镜像一样拉下来、一起导出,
   服务器不用连 Docker Hub。它的服务名(给 `build.sh <服务名>` 用)取镜像名的最后一段(`redis:7.4.1-alpine` → `redis`);
   和底座用的是同一个镜像就不再单独算。
+- **连接数多的服务要抬文件描述符上限**:Docker 29 起容器里缺省只有 1024,一条连接占一个。Rust 写的服务照底座的 app 加一行
+  `ulimits: { nofile: 65536 }`;Node、Go 写的和 redis 启动时会自己抬高,不用写。
 - **配置**:compose 用同目录的 `.env` 做插值,`${MEDIA_KEY_SECRET}` 直接能用;写成 `${…:?说明}` 漏配时起不来、报得清楚。
   只在 `environment` 里点名要的几项,别 `env_file: .env`:整份 `.env` 里有全部数据库密码(最小权限,见 `docker-compose.prod.yml` 的文件头)。
 - **随版本走**:部署包里有它,就存进那一版的 `releases/<包名>/`。退回没有它的版本时部署目录里的会删掉,项目服务被
@@ -191,7 +193,8 @@ TRANSCODER_WORKERS=2
 2. 载入 `images/` 里有的镜像(没有的沿用服务器上已有的),核对这一版要用的镜像都在;缺了就停在这里,现有服务不动。
 3. 升级时**先备份一次数据库**(服务照常在跑;`DEPLOY_SKIP_BACKUP=1` 跳过)。备份失败就停下,什么都没改。
    这一版有新迁移(migrate 镜像和现在的不一样)就接着**在这份备份上试跑一遍**:另起一个临时数据库,恢复备份、跑完迁移就删。
-   没通过就停下,正在跑的旧版、它的数据库和配置都没动过。试跑不停站,要占大约两倍数据库大小的磁盘;
+   没通过就停下,正在跑的旧版、它的数据库和配置都没动过。通过了会打印用了多久:正式跑的时候,网站大约就停这么久。
+   试跑不停站,要占大约两倍数据库大小的磁盘;
    `DEPLOY_SKIP_REHEARSAL=1` 跳过(没做备份也就不试跑)。
    从多租户之前的版本升级(idm 里有账号表、还没有成员关系表)会在这之前先停 app / idm,并在 `DEPLOY_DIR` 留标记
    `.pending-rebuild-search`(第 7 步用)。
@@ -202,7 +205,11 @@ TRANSCODER_WORKERS=2
    (`10-tenancy-roles.sh`):app / content / search 各拆成 owner(迁移、拥有表)/ 运行时(只有 DML)/
    system(BYPASSRLS,后台任务);老库里的表从运行时账号转给 owner、给运行时 / system 账号授 DML,数据不动,可重复执行。
    已经归 owner 的表不再重授(项目迁移里收紧的权限不会被还原,新表的授权靠 default privileges)。
-6. `up -d --wait`:迁移是一次性任务,app / idm 等它成功才启动;全部健康才往下走,失败会打印状态、日志和怎么退回上一版。
+6. 有没执行过的迁移:先停 app / idm(和项目自己的服务),单独把迁移跑完,**跑多久等多久**,每分钟报一次进度、在等谁的锁。然后 `up -d --wait` 起全部服务,全部健康才往下走
+   (最多等 `DEPLOY_WAIT_SECONDS` 秒,缺省 300,不含迁移);失败会打印状态、日志和怎么退回上一版。
+   从停 app / idm 到新版起来,**整个网站不能访问**:约等于迁移用的时间再加十几秒。没有新迁移时只停重启的那几秒到十几秒。
+   迁移失败时**网站停着**,会说执行了几条、还差几条:修好迁移重新部署,从没执行的那条接着跑;或者按提示 `rollback.sh` 退回上一版。
+   (试跑能提前发现大部分失败,那时网站还没停。)跑到一半 SSH 断了,迁移会自己跑完,但 app / idm 停着:再执行一次部署包,它会先等那次迁移结束。
    nginx 配置、JWT 密钥、超管账号文件变了就重建用到它的容器 —— 单文件挂载的内容改了,compose 自己看不出来。
 7. 有第 3 步的标记(多租户升级那次,或上次回填没成功)就回填 search 读模型:用 compose 里的一次性服务
    `rebuild-search` 跑一次 `rebuild_search`(同一镜像、幂等;它单独拿 idm / app / search 三个库的账号 —— 常驻的 app
@@ -225,10 +232,12 @@ bash rollback.sh                 # 退回上一版(镜像和配置都在服务�
 
 **只回程序,不动数据。** `.env` 和密钥也回到那一版:升级之后换过的密码会退回旧值。要再回到新版本:`bash rollback.sh <版本名>`。
 
-新版本带了改表结构的迁移时,旧程序认不得新的库,脚本会先检查并停下,现有服务不受影响。两条路,它会打印出具体命令:
+新版本带了改表结构的迁移时,旧程序认不得新的库,脚本会先检查并停下,现有服务不受影响。两条路,它会打印出能用的那条的具体命令:
 
 1. **迁移能无损回退**(加了列、加了表):停 app / idm,用现在这版的 migrate 把多出来的几条 `revert` 掉,再 `rollback.sh`。
    回退前看一眼 `baserust/migrations/<schema>/` 里对应的 `.down.sql`:升级后写进新列、新表的数据会丢。
+   **多出来的编号比那一版自己的小时不能这么退**(项目的迁移从 1000 编起,底座后来又加了 00xx 的):`revert` 每次退编号最大的一条,
+   会先把项目自己的表连数据一起删掉。脚本认得出来,这时只给第 2 条。
 2. **不能**(迁移改写过数据):`bash rollback.sh <版本名> --restore <备份目录>`,程序和库一起退回升级前自动备份的那一份
    (`bash restore.sh --list` 里名字带 `before-deploy` 的),升级后产生的数据会丢。
 
@@ -244,7 +253,8 @@ bash rollback.sh                 # 退回上一版(镜像和配置都在服务�
 | `BACKUP_KEEP` | `7` | 留最近几份。日常备份、升级前的备份分开算 |
 | `BACKUP_TIME` | `03:30` | 每天几点;`off` = 不装定时任务(已经装了的会卸掉) |
 
-- 每份一个目录:`db.dump`(整库)、`counts.txt`(同一时刻各表的行数)、`minio/`(全部文件)、校验和、当时的 `VERSION`。
+- 每份一个目录:`db.dump`(整库,zstd 压缩;以前 gzip 的备份照样能恢复)、`counts.txt`(同一时刻各表的行数)、`minio/`(全部文件)、校验和、当时的 `VERSION`。
+  往别处拷要拷整个目录:少了校验和 `SHA256SUMS`,恢复时查不出 `db.dump` 有没有坏(gzip 的导出自己带校验,zstd 的不带)。
   没变的文件和上一份备份是同一份(硬链接),留 7 份不会占 7 倍空间;每份都能单独恢复、单独删。
 - 定时任务是 systemd timer:`systemctl list-timers | grep backup` 看下次什么时候跑,`journalctl -u <项目名>-backup` 看结果,
   `systemctl --failed` 看有没有失败。关机错过的那次,开机后补跑。没有 systemd 的机器用 `/etc/cron.d`。
@@ -267,11 +277,25 @@ bash restore.sh --list
 bash restore.sh /opt/<项目名>-backup/<时间>              # 库 + 文件;--db-only / --files-only 只恢复一半
 ```
 
-1. 校验备份,恢复到一个临时库并逐表核对行数,文件复制到临时目录。这时网站还在正常跑,任何一步不对都停下,现有数据没动。
+1. 校验备份,恢复到一个临时库、逐表核对行数、补上优化器统计(不补的话刚换上去时查询会很慢),文件复制到临时目录。
+   这时网站还在正常跑,任何一步不对都停下,现有数据没动。
 2. 停 app / idm / web / nginx,换上恢复出来的库和文件,清空 JetStream 和 Redis,再启动并经网关检查。停机时间主要是重启的时间。
 3. 恢复前的库改名成 `<库名>_before_restore`、文件留在 `data/minio.before-restore`。确认没问题后照最后打印的命令删。
 
 备份比现在的程序旧:启动时自动跑迁移补上。备份比程序新(先回滚了程序):先部署备份里 `VERSION` 写的那一版。
+
+**不经过 `restore.sh`、自己只导数据**(`pg_restore --data-only`,比如换库、只挪一个 schema):计数和汇总会变成两倍 —— 导入原表时触发器数了
+一遍,汇总表自己的行又导进来一遍,多半不报错,列表总数和页数从此都是错的。导的时候加 `--disable-triggers`(要超级用户);已经导了就用超级用户
+或各 schema 的 owner 账号重算一遍(挡住写入到算完为止,读不受影响):
+
+```sql
+select app.track_visible_rows('app.widgets');      -- 项目自己登记过的表也各来一次
+select search.recount_account_tallies(), search.recount_auth_events();
+select ops.recount_day_rollups(), ops.recount_log_hours();
+```
+
+恢复库时几路一起跑:CPU 核数的一半,最多 4 路,不到 4 核就是单线程。几路一起跑时另起一个一次性容器去读备份目录。`RESTORE_JOBS=<几路>` 自己定,
+`RESTORE_JOBS=1` 是单线程、不另起容器。
 
 **整台服务器没了**:新服务器上用本机的部署包部署(`build.sh --all`),再把备份目录传上去 `restore.sh`。
 
@@ -478,6 +502,7 @@ docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml logs
 
 nginx 只服 HTTP,缺省监听 `127.0.0.1:8080`(80 / 443 留给外层代理)。HTTPS 和域名由前面的 1Panel / LB 负责:把域名反代到 `http://127.0.0.1:<端口>`,
 网站配置里加 `client_max_body_size 50m;`(浏览器直传文件到 `/content/` 的上限;经 API 上传的,本项目的 nginx 放到 12 MB、后端单个文件收到 10 MB)。
+**反代要走上游组,别直接写地址**,见下面[「外层到网关用长连接」](#外层到网关用长连接)。
 后端 cookie 带 `Secure`,**必须经 HTTPS 访问才能登录**。
 HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响应头(防嵌入、nosniff、CSP 等)nginx 已经加了。
 
@@ -501,6 +526,21 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 
 部署前想先验证:`ssh -L <本机端口>:127.0.0.1:<端口> <服务器>`,然后本机浏览器打开 `http://localhost:<本机端口>/health`。
 
+### 外层到网关用长连接
+
+外层直接反代到 `http://127.0.0.1:<端口>`(1Panel 的「反向代理」缺省就是)时,每个请求都新建一条到网关的连接,用过的端口要等 60 秒才能再用。
+访问一密端口就用光,外层成片回 502。写成 `upstream` 组才会复用连接。实测(Docker 29 + 1Panel 的 OpenResty,64 并发取一个小文件):
+直接反代起初每秒 2700 次,十来秒后掉到几百次、大部分是 502;走上游组每秒 1–2 万次,没有错误。
+
+- **1Panel**:在网站的「负载均衡」里建一个(名字如 `shop_gateway`,节点填 `127.0.0.1:<端口>`),再把「反向代理」的后端地址改成
+  `http://shop_gateway`。OpenResty / nginx 1.29.7 起写成组就会复用;更老的,在负载均衡的配置文件里加一行 `keepalive 64;`。
+  「反向代理」里还有两个缓存开关:
+  - 「浏览器缓存」选**不修改**。打开它会改写静态资源的 `Cache-Control`,本来能在浏览器里存一年的文件,过一会儿就要重新取;
+  - 「服务器缓存」**不能开**。它忽略接口的 `Cache-Control` 和 `Set-Cookie`,缓存的键里也没有登录态,会把一个人的数据发给另一个人。
+- **手写的 nginx**:照 [`deploy/prod/outer-nginx.conf.example`](../../deploy/prod/outer-nginx.conf.example)。
+- 每台服务器手工改一次,不用重新部署;代理层数没变,`TRUSTED_PROXY_HOPS` 不用动。
+- 暂时改不了外层的,先在服务器上设 `net.ipv4.tcp_tw_reuse=1`(sysctl):端口不会再用光,稳在每秒 3000 次左右。
+
 ## 外部监控
 
 让外部的监控服务每分钟探 `https://<域名>/ready`:app、idm 和它们连的数据库、NATS 都通回 200,否则 503。
@@ -509,8 +549,34 @@ HSTS 也在 1Panel 那一层开(确认整站都走 HTTPS 之后);其余安全响
 ## 资源
 
 每个常驻容器有内存上限(`APP_MEM_LIMIT` 等,缺省值见 `baserust/docker-compose.prod.yml`,项目可以在 `compose.project.yml` 里收紧;合计给数据库和系统留出余量),某个服务内存失控时被杀的是它自己,不是数据库;
-pg 缺省不设上限。数据量上来、机器内存富余时在 `.env.prod` 里调 `PG_SHARED_BUFFERS`(一般给内存的 1/4,同时把 `PG_SHM_SIZE` 调到比它大)、
-`PG_EFFECTIVE_CACHE_SIZE`;别的参数用 `PG_EXTRA_ARGS`。超过 1 秒的 SQL 记在 pg 的日志里(`PG_LOG_MIN_DURATION`)。
+pg 缺省不设上限。超过 1 秒的 SQL 记在 pg 的日志里(`PG_LOG_MIN_DURATION`),别的参数用 `PG_EXTRA_ARGS`。
+
+网关的上限(`NGINX_MEM_LIMIT`,缺省 320 MB)里,静态资源的缓存(内存盘)最多占 64 MB,另外每个 CPU 核约占 4 MB:超过 64 核的机器把它调大。
+前端静态资源(没压缩的)加起来超过 10 MB 的项目(底座 2.6 MB)还要调大内存盘,否则有人短时间内把全部文件取一遍就能塞满它,那几秒里别人取没存过的文件
+会断在一半:在 `compose.project.yml` 里给 `nginx` 写 `tmpfs: ["/var/cache/nginx/assets:size=128m"]`,`NGINX_MEM_LIMIT` 也多给 64 MB(`384m`)。
+
+**数据库的内存参数**缺省就是 postgres 自己的缺省值,部署脚本不会替你改。数据量上来、机器内存富余时,照下表写进 `.env.prod`,重新打包部署:
+
+| 服务器内存 | `PG_SHARED_BUFFERS` | `PG_EFFECTIVE_CACHE_SIZE` | `PG_MIGRATE_MEM` |
+|---|---|---|---|
+| 不设时的值 | `128MB` | `4GB` | 跟数据库走(64 MB) |
+| 4 GB 及以下 | 不设 | 不设 | 不设 |
+| 8 GB | `1GB` | 不设 | `256MB` |
+| 16 GB | `3GB` | `8GB` | `512MB` |
+| 32 GB | `6GB` | `16GB` | `512MB` |
+| 64 GB 及以上 | `8GB` | `32GB` | `512MB` |
+
+- **表里是一台服务器只跑一个项目的值**,几个项目就平分。给 pg 容器设了内存上限的(`PG_MEM_LIMIT`,或 `compose.project.yml` 里的 `mem_limit`),
+  按上限查表,不按整机:共享缓冲区是慢慢占满的,设得比上限还大,起来时一切正常,占到上限数据库就被内核杀掉。
+- **不急着设**。主要的好处是少写盘:实测同样的写入量,共享缓冲区从 128 MB 调到 2.4 GB,数据页写盘从 1443 MB 降到 576 MB;读查询在数据都进了
+  系统缓存时看不出差别。`PG_MIGRATE_MEM` 让迁移里建索引快一些(实测 9.3 → 7.0 秒)。
+- **前两项改了要重建一次数据库容器**:下次部署时自动做,正好在查库的接口会报错一两秒。`PG_MIGRATE_MEM` 只管迁移自己的连接,不用重建。
+- **和 `/dev/shm` 无关**:调大共享缓冲区不用跟着调 `PG_SHM_SIZE`。那个只给并行查询用,日志里出现 `could not resize shared memory segment` 才调大。
+- **系统不许超额分配内存的**(`sysctl vm.overcommit_memory` 是 `2`):共享缓冲区启动时就要一次申请到,申请不到数据库起不来,日志里是
+  `could not map anonymous shared memory`。设之前看 `grep Commit /proc/meminfo`,`CommitLimit` 减 `Committed_AS` 要比要设的值大出一截。
+  已经起不来了(`rollback.sh` 也要先连上数据库,这时用不了):在服务器的部署目录里删掉 `.env` 的这一行,执行
+  `docker compose -p <项目名> -f docker-compose.prod.yml -f compose.web.yml up -d --wait pg`(有项目钩子时再加 `-f compose.project.yml`),
+  数据库就回来了,数据不受影响;再改本机的 `.env.prod`,重新打包部署。
 
 ## 数据迁移(旧服务器 → 新服务器)
 

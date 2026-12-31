@@ -90,11 +90,12 @@ echo "  剩 $((free_kb / 1024)) MB,估计最多要 $((need_kb / 1024)) MB"
 step "导出数据库"
 # 开一个只读事务导出快照,pg_dump 和数行数都用它:服务在写入,不用同一个快照,行数和导出的内容就对不上。
 # psql 的标准输出留给 pg_dump 的内容,行数写到容器里的文件,随后取出来。
+# nice 写在容器里:定时任务设的优先级管不到 docker exec 起的进程。zstd 比缺省的 gzip 快一倍多,大小差不多。
 "${COMPOSE[@]}" exec -T pg sh -c 'exec psql -X -q -At -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >"$PARTIAL/db.dump" <<SQL || die "导出数据库失败"
 begin transaction isolation level repeatable read, read only;
 select pg_export_snapshot() as snapshot \gset
 \setenv BACKUP_SNAPSHOT :snapshot
-\! pg_dump -U "\$POSTGRES_USER" -d "\$POSTGRES_DB" -Fc --snapshot="\$BACKUP_SNAPSHOT" </dev/null
+\! nice -n 19 pg_dump -U "\$POSTGRES_USER" -d "\$POSTGRES_DB" -Fc --compress=zstd --snapshot="\$BACKUP_SNAPSHOT" </dev/null
 \if :SHELL_ERROR
   do \$\$ begin raise exception 'pg_dump 失败'; end \$\$;
 \endif
