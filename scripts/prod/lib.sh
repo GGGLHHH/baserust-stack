@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# deploy.sh / backup.sh / restore.sh / rollback.sh 共用的函数。只被 source,不单独执行;调用方已 set -euo pipefail。
+# deploy.sh / backup.sh / restore.sh / rollback.sh / host-report.sh 共用的函数。只被 source,不单独执行;调用方已 set -euo pipefail。
 # 部署时和那几个脚本一起装到部署目录。除 die / step / env_of 外,都要先在部署目录里调 load_project。
 
 die() { echo "❌ $*" >&2; exit 1; }
@@ -97,6 +97,30 @@ from information_schema.tables
 where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')
 order by 1 \\gexec"
 
+# ── 给后台监控页的记录 ─────────────────────────────────
+# 应用只读地挂着这个目录(HOST_REPORT_DIR):host.json 由 host-report.sh 每分钟写一份,备份、发版的结果在这里各记一行。
+# 里面没有密码;脚本的 umask 是 077,而容器里的应用不是 root,所以要另外放开读权限。
+HOST_REPORT=data/host-report
+prepare_host_report() { mkdir -p "$HOST_REPORT"; chmod 755 "$HOST_REPORT"; }
+
+utc() { date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }   # $1=时间戳
+
+# 转成 JSON 字符串(带引号);换行和控制字符换成空格,最多 300 个字。
+json_string() { printf '%s' "$1" | tr '\000-\037' ' ' | cut -c1-300 | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/^/"/' -e 's/$/"/'; }
+
+# 往记录里加一行,只留最近 200 行。记不上不影响正事。$1=文件名 $2=一行 JSON
+record_event() {
+  local file="$HOST_REPORT/$1"
+  { prepare_host_report && { tail -n 199 "$file" 2>/dev/null || true; echo "$2"; } >"$file.new" && chmod 644 "$file.new" && mv "$file.new" "$file"; } \
+    || echo "  ⚠️ 没能记进 $file(后台监控页会少这一条)" >&2
+}
+record_release() { # $1=release | rollback
+  record_event releases.jsonl "{\"at\":\"$(utc "$(date +%s)")\",\"kind\":\"$1\",\"label\":$(json_string "$(sed -n 's/^stack: \([^ ]*\).*/\1/p' VERSION)")}"
+}
+
+backup_directory() { local dir="${BACKUP_DIR:-$(env_of BACKUP_DIR)}"; echo "${dir:-/opt/$NAME-backup}"; }
+backup_schedule() { local at; at="$(env_of BACKUP_TIME)"; echo "${at:-03:30}"; }   # HH:MM,或者 off
+
 # ── 版本目录 ───────────────────────────────────────────
 # releases/<包名>/ 存每一版的配置(compose、.env、nginx、密钥、建库脚本、VERSION,不含镜像);compose 里自家镜像的 tag 是
 # 那一版的指纹,所以换回一份配置就是换回一版程序。.current 记当前是哪一版;目录里有 .deployed 的是部署成功过的。
@@ -126,6 +150,7 @@ install_release() {
   copy_release "$RELEASES/$1" .
   echo "$1" >"$RELEASES/.current"
   mkdir -p data/postgres data/minio data/nats data/redis
+  prepare_host_report
   project_data | while read -r dir _; do mkdir -p "data/$dir"; done
   # app / idm 容器以 uid 10001 运行:私钥和超管账号文件只给它读,公钥谁都能读。
   chown 10001:10001 keys/prod-ed25519.pem seed.prod.toml

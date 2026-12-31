@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>系统监控：交互原型</title>
+<style>
+*,*::before,*::after{box-sizing:border-box}
+:root{color-scheme:light;
+  --bg:#fafafa;--panel:#fff;--soft:#f4f4f5;--line:#e4e4e7;--axis:#c2c2c2;--text:#18181b;--muted:#666;
+  --strong:#18181b;--on-strong:#fafafa;--series:oklch(.55 .2 280);--track:oklch(.92 .035 280);
+  --bad:#c81e1e;--bad-soft:#fdecec;--ok:#15803d;--ok-soft:#e8f6ed;--warn:#a15c07;--warn-soft:#fdf3e1;--warn-fill:#d98a06}
+:root[data-theme=dark]{color-scheme:dark;
+  --bg:#0a0a0a;--panel:#141414;--soft:#212121;--line:#2e2e2e;--axis:#474747;--text:#f4f4f5;--muted:#a1a1aa;
+  --strong:#f4f4f5;--on-strong:#18181b;--series:oklch(.72 .18 280);--track:oklch(.32 .06 280);
+  --bad:#f87171;--bad-soft:#3a1717;--ok:#4ade80;--ok-soft:#12301d;--warn:#fbbf24;--warn-soft:#33260a;--warn-fill:#fbbf24}
+html,body{margin:0;min-height:100%}
+body{font:14px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text)}
+button,select,input{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:2px solid var(--series);outline-offset:2px}
+.app{display:grid;grid-template-columns:200px minmax(0,1fr);min-height:100vh}
+.side{padding:20px 12px;display:flex;flex-direction:column;gap:2px}
+.side small{color:var(--muted);padding:4px 12px 8px}
+.side span{padding:8px 12px;border-radius:8px;color:var(--muted)}
+.side span.on{background:var(--soft);color:var(--text);font-weight:500}
+main{margin:8px 8px 76px 0;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px;min-width:0;display:flex;flex-direction:column;gap:18px}
+h1{font-size:18px;margin:0;font-weight:600}
+h2{font-size:14px;margin:0;font-weight:600}
+p{margin:0}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.push{margin-left:auto}
+.muted{color:var(--muted)}
+.small{font-size:12px}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{border:0;background:none;padding:8px 12px;color:var(--muted);white-space:nowrap;border-bottom:2px solid transparent;display:flex;gap:6px;align-items:center}
+.tabs button[aria-selected=true]{color:var(--text);font-weight:500;border-bottom-color:var(--text)}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}
+.seg button{border:0;background:none;padding:5px 11px;white-space:nowrap}
+.seg button+button{border-left:1px solid var(--line)}
+.seg button[aria-pressed=true]{background:var(--soft);font-weight:500}
+.btn{border:1px solid var(--line);background:none;border-radius:8px;padding:5px 11px;white-space:nowrap}
+.btn:hover,.seg button:hover{background:var(--soft)}
+.link{border:0;background:none;padding:0;text-decoration:underline;text-underline-offset:3px;text-decoration-color:var(--axis);text-align:left}
+.tag{display:inline-flex;gap:4px;align-items:center;border-radius:999px;padding:1px 9px;font-size:12px;white-space:nowrap;font-weight:400}
+.tag.ok{background:var(--ok-soft);color:var(--ok)}
+.tag.warn{background:var(--warn-soft);color:var(--warn)}
+.tag.bad{background:var(--bad-soft);color:var(--bad)}
+.tag.plain{border:1px solid var(--line);color:var(--muted)}
+.new{display:none;border:1px dashed var(--series);border-radius:999px;padding:0 7px;font-size:11px;font-weight:400;color:var(--text)}
+.shownew .new{display:inline-block}
+.verdict{border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.verdict>.top{display:flex;gap:10px;align-items:center;padding:14px 16px;font-size:16px;font-weight:600;flex-wrap:wrap}
+.verdict.ok>.top{background:var(--ok-soft)}.verdict.warn>.top{background:var(--warn-soft)}.verdict.bad>.top{background:var(--bad-soft)}
+.issue{display:flex;gap:12px;align-items:center;padding:12px 16px;border-top:1px solid var(--line);flex-wrap:wrap}
+.issue>div{flex:1 1 320px;min-width:0}
+.issue b{font-weight:600}
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}
+.card{border:1px solid var(--line);border-radius:12px;padding:14px 16px;min-width:0}
+.kpi .v{font-size:28px;font-weight:600;line-height:1.2;margin:4px 0;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.kpi .v small{font-size:14px;font-weight:400;color:var(--muted)}
+.charts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.charts.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+figure{margin:0}
+figcaption{display:flex;gap:8px;align-items:baseline;margin-bottom:6px;font-weight:500}
+figcaption .now{margin-left:auto;font-weight:600}
+.plot{position:relative;height:172px}
+.plot svg{display:block;width:100%;height:100%;cursor:pointer;touch-action:pan-y}
+.plot text{font-size:11px;fill:var(--muted);font-variant-numeric:tabular-nums}
+.tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;box-shadow:0 4px 14px rgb(0 0 0/.14);white-space:nowrap;z-index:3}
+.tip div{display:flex;gap:8px;align-items:center}
+.tip b{font-size:13px}
+.key{display:inline-block;width:14px;height:0;border-top:2px solid var(--series)}
+.key.prev{border-top-color:var(--axis)}
+.key.mark{width:0;height:12px;border-top:0;border-left:1.5px solid var(--muted)}
+.legend{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px;align-items:center}
+.legend span{display:inline-flex;gap:6px;align-items:center}
+.pts{height:172px;overflow:auto;border:1px solid var(--line);border-radius:8px}
+.wrap{border:1px solid var(--line);border-radius:12px;overflow-x:auto}
+table{border-collapse:collapse;width:100%}
+.wide table{min-width:max(100%,520px)}
+th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:var(--soft);font-weight:500;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+td.nw{white-space:nowrap}
+.verdict>.top .tag{background:var(--panel)}
+.pts th,.pts td{padding:4px 10px;font-size:12px}.pts th{position:sticky;top:0}
+code{font-family:ui-monospace,Consolas,monospace;font-size:12.5px;overflow-wrap:anywhere}
+.meter{margin-top:7px;height:8px;border-radius:99px;background:var(--track);overflow:hidden;min-width:70px}
+.meter i{display:block;height:100%;border-radius:99px;background:var(--series)}
+.meter.warn{background:var(--warn-soft)}.meter.warn i{background:var(--warn-fill)}
+.meter.bad{background:var(--bad-soft)}.meter.bad i{background:var(--bad)}
+.sect{display:flex;flex-direction:column;gap:10px}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
+.empty{padding:22px;text-align:center;color:var(--muted)}
+.demo{position:fixed;inset:auto 0 0 0;background:var(--warn-soft);border-top:1px solid var(--line);padding:8px 16px;display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center;font-size:13px;z-index:5}
+.demo .seg{background:var(--panel)}
+@media (max-width:1100px){.kpis,.charts,.charts.two{grid-template-columns:repeat(2,minmax(0,1fr))}.pair{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:760px){.app{grid-template-columns:minmax(0,1fr)}.side{display:none}main{margin:8px 8px 170px;padding:14px}.charts,.charts.two{grid-template-columns:minmax(0,1fr)}.push{margin-left:0}}
+</style>
+</head>
+<body class="shownew">
+<div class="app">
+  <div class="side" aria-hidden="true"><small>管理</small><span>首页</span><span>组织管理</span><span>账号管理</span><span>登录审计</span><span class="on">系统监控</span></div>
+  <main id="main"></main>
+</div>
+<div class="demo">
+  <strong>演示用，正式页面没有这一条。数据都是编的。</strong>
+  <span class="seg" id="scen" role="group" aria-label="切换情形"></span>
+  <label><input type="checkbox" id="marknew" checked> 标出新增的内容</label>
+  <button class="btn" id="theme">切换深色 / 浅色</button>
+</div>
+<script>
+'use strict'
+const $ = (s, r = document) => r.querySelector(s)
+const $$ = (s, r = document) => [...r.querySelectorAll(s)]
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c])
+const pad = n => String(n).padStart(2, '0')
+const NOW = Date.now(), HOUR = 3600e3
+const at = h => new Date(NOW - h * HOUR)
+const hm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`
+const md = d => `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+const mdhm = d => `${md(d)} ${hm(d)}`
+const night = days => { const d = new Date(NOW); d.setHours(3, 0, 0, 0); if (d > NOW) d.setDate(d.getDate() - 1); d.setDate(d.getDate() - days); return d }
+
+let scen = 'warn', tab = 'overview', range = '1h', view = 'line', proc = 'app', win = null
+
+// ── 时间范围 ──
+const RANGES = {
+  '1h': { name: '1 小时', hours: 1, n: 60, back: 24, prev: '昨天此时', tick: hm },
+  '24h': { name: '24 小时', hours: 24, n: 96, back: 24, prev: '前一天', tick: hm },
+  '7d': { name: '7 天', hours: 168, n: 84, back: 168, prev: '上一周', tick: md },
+  '30d': { name: '30 天', hours: 720, n: 90, back: 720, prev: '前 30 天', tick: md },
+  '90d': { name: '90 天', hours: 2160, n: 90, back: 2160, prev: '前 90 天', tick: md },
+  '1y': { name: '1 年', hours: 8760, n: 73, back: 8760, prev: '前一年', tick: md },
+}
+const events = () => [
+  { h: scen === 'bad' ? 22 / 60 : 9, label: 'v1.8.0 发版' },
+  { h: 62, label: '服务器重启' },
+  { h: 5 * 24 + 3, label: 'v1.7.2 发版' },
+  { h: 19 * 24, label: 'v1.7.1 发版' },
+]
+
+// ── 编出来的数据：一个指标在 h 小时前的值。past = 对比用的旧数据，不带这次故障 ──
+const noise = (seed, h) => { const x = Math.sin(seed * 91.7 + Math.round(h * 60) * 12.9898) * 43758.5453; return x - Math.floor(x) - .5 }
+const day = h => { const t = at(h).getHours() + at(h).getMinutes() / 60; return .5 + .5 * Math.sin((t - 9) / 24 * 2 * Math.PI) }
+const surge = (h, past) => scen !== 'bad' || past || h > 22 / 60 ? 0 : Math.min(1, (22 / 60 - h) * 60 / 6)
+const mix = (a, b, k) => a + (b - a) * k
+const disk = (h, past) => scen === 'warn' ? Math.max(past ? 38 : 44, 86 - 1.5 * h / 24) : Math.max(40, 61 - .12 * h / 24)
+const METRICS = {
+  req: { name: '请求量', unit: '次/分', f: (h, p) => (26 + 34 * day(h)) * (1 + .22 * noise(1, h)) * (p ? .94 : 1), d: 0 },
+  err: { name: '错误率（5xx）', unit: '%', f: (h, p) => mix(.2 + .18 * noise(2, h), 6.2, surge(h, p)), d: 1, limit: 1, limitName: '上限 1%', min: 2 },
+  p95: { name: '响应时间（95% 的请求快于它）', unit: 'ms', f: (h, p) => mix(118 + 46 * day(h) + 34 * noise(3, h), 1840, surge(h, p)), d: 0, limit: 1000, limitName: '上限 1000 ms' },
+  lcp: { name: '页面打开时间（75% 的访问快于它）', unit: '秒', f: h => 1.6 + .5 * noise(4, h), d: 1, limit: 2.5, limitName: '上限 2.5 秒', isNew: 1 },
+  jserr: { name: '前端报错', unit: '次/时', f: (h, p) => mix(Math.max(0, 1.4 + 3 * noise(5, h)), 21, surge(h, p)), d: 0 },
+  conn: { name: '数据库连接数', unit: '个', f: (h, p) => mix(22 + 8 * day(h) + 5 * noise(6, h), 71, surge(h, p)), d: 0, limit: 100, limitName: '上限 100', max: 100, isNew: 1 },
+  dbp95: { name: '数据库操作耗时（95% 快于它）', unit: 'ms', f: (h, p) => mix(6 + 3 * noise(7, h), 920, surge(h, p)), d: 0 },
+  cpu: { name: 'CPU', unit: '%', f: (h, p) => mix(14 + 16 * day(h) + 9 * noise(8, h), 47, surge(h, p)), d: 0, limit: 85, limitName: '提醒线 85%', max: 100, isNew: 1 },
+  mem: { name: '内存', unit: '%', f: h => 57 + 3 * day(h) + 1.5 * noise(9, h), d: 0, limit: 85, limitName: '提醒线 85%', max: 100, isNew: 1 },
+  disk: { name: '磁盘', unit: '%', f: disk, d: 0, limit: 80, limitName: '提醒线 80%', max: 100, isNew: 1 },
+  net: { name: '网络流量', unit: 'MB/s', f: h => 1.1 + 1.8 * day(h) + .9 * noise(10, h), d: 1, isNew: 1 },
+}
+const show = (m, v) => v.toLocaleString('zh-CN', { minimumFractionDigits: m.d, maximumFractionDigits: m.d })
+const series = key => {
+  const m = METRICS[key], r = RANGES[range], now = [], prev = [], hours = []
+  for (let i = 0; i < r.n; i++) {
+    const h = r.hours * (1 - i / (r.n - 1))
+    hours.push(h); now.push(Math.max(0, m.f(h, false))); prev.push(Math.max(0, m.f(h + r.back, true)))
+  }
+  return { m, hours, now, prev }
+}
+
+// ── 小零件 ──
+const ICON = { ok: '✓', warn: '!', bad: '✕' }
+const WORD = { ok: '正常', warn: '要注意', bad: '异常' }
+const tag = (s, text = WORD[s]) => `<span class="tag ${s}"><span aria-hidden="true">${ICON[s]}</span>${esc(text)}</span>`
+const isNew = '<span class="new">新增</span>'
+const meter = (v, max, s = 'ok', label = '') => `<div class="meter ${s}" role="meter" aria-valuenow="${v}" aria-valuemin="0" aria-valuemax="${max}" aria-label="${esc(label)}"><i style="width:${Math.min(100, v / max * 100)}%"></i></div>`
+const table = (heads, rows, empty = '没有数据') => rows.length === 0 ? `<div class="wrap empty">${empty}</div>`
+  : `<div class="wrap wide"><table><thead><tr>${heads.map(h => `<th class="${h[1] ?? ''}">${h[0]}</th>`).join('')}</tr></thead><tbody>${rows.map(r => `<tr>${r.map((c, i) => `<td class="${heads[i][1] ?? ''}">${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`
+const sect = (title, body, fresh = false, extra = '') => `<section class="sect"><div class="row"><h2>${title}</h2>${fresh ? isNew : ''}${extra}</div>${body}</section>`
+const seg = (items, cur, act, label) => `<span class="seg" role="group" aria-label="${label}">${items.map(([k, t]) => `<button data-act="${act}" data-k="${k}" aria-pressed="${k === cur}">${t}</button>`).join('')}</span>`
+const go = (k, t) => `<button class="link" data-act="tab" data-k="${k}">${t}</button>`
+
+const chart = key => {
+  const { m, now } = series(key)
+  return `<figure class="card" data-chart="${key}"><figcaption>${m.name}${m.isNew ? isNew : ''}<span class="now">${show(m, now.at(-1))} <span class="muted small">${m.unit}</span></span></figcaption><div class="slot"></div></figure>`
+}
+const chartBar = () => `<div class="row">
+  ${seg(Object.entries(RANGES).map(([k, r]) => [k, r.name]), range, 'range', '时间范围')}
+  ${seg([['line', '曲线'], ['table', '表格']], view, 'view', '曲线或表格')}
+  <div class="legend push"><span><i class="key"></i>现在</span><span><i class="key prev"></i>${RANGES[range].prev}${isNew}</span><span><i class="key mark"></i>发版 / 重启${isNew}</span></div>
+</div>`
+
+// ── 画曲线 ──
+const nice = v => { const p = 10 ** Math.floor(Math.log10(v)); return [1, 2, 2.5, 5, 10].map(k => k * p).find(k => k >= v) }
+function draw(fig) {
+  const slot = $('.slot', fig), { m, hours, now, prev } = series(fig.dataset.chart), r = RANGES[range]
+  if (view === 'table') {
+    slot.innerHTML = `<div class="pts" tabindex="0"><table><thead><tr><th>时间</th><th class="n">现在</th><th class="n">${r.prev}</th></tr></thead><tbody>${hours.map((h, i) => `<tr><td>${mdhm(at(h))}</td><td class="n">${show(m, now[i])}</td><td class="n">${show(m, prev[i])}</td></tr>`).reverse().join('')}</tbody></table></div>`
+    return
+  }
+  slot.innerHTML = '<div class="plot"></div>'
+  const box = slot.firstChild, W = box.clientWidth, H = 172, L = 42, R = 12, T = 22, B = 22
+  const peak = Math.max(...now, ...prev, m.min ?? 0)
+  // 离上限还远时不为了画上限把曲线压扁
+  const near = m.limit !== undefined && (m.max !== undefined || peak > m.limit * .55 || m.min !== undefined)
+  const top = m.max ?? nice(Math.max(peak * 1.05, near ? m.limit * 1.1 : 0))
+  const x = i => L + (W - L - R) * i / (r.n - 1), y = v => T + (H - T - B) * (1 - v / top)
+  const path = a => a.map((v, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`).join('')
+  const dec = top < 5 ? 1 : 0
+  const grid = [0, .5, 1].map(k => `<line x1="${L}" x2="${W - R}" y1="${y(top * k)}" y2="${y(top * k)}" stroke="var(--${k ? 'line' : 'axis'})"/><text x="${L - 6}" y="${y(top * k) + 4}" text-anchor="end">${(top * k).toFixed(top * k % 1 ? Math.max(1, dec) : 0)}</text>`).join('')
+  const ticks = [0, .5, 1].map(k => `<text x="${x((r.n - 1) * k)}" y="${H - 5}" text-anchor="${['start', 'middle', 'end'][k * 2]}">${r.tick(at(r.hours * (1 - k)))}</text>`).join('')
+  const lines = events().filter(e => e.h < r.hours).map(e => L + (W - L - R) * (1 - e.h / r.hours))
+  let last = Infinity
+  const marks = events().filter(e => e.h < r.hours).map(e => {
+    const ex = L + (W - L - R) * (1 - e.h / r.hours), w = [...e.label].reduce((s, c) => s + (c > '\u2e80' ? 11 : 6.5), 8)
+    const right = ex + w < W - R, from = right ? ex + 4 : ex - w, fits = (right ? ex + w < last : ex < last && from > L) && !lines.some(l => l !== ex && l > Math.min(ex, from) - 2 && l < Math.max(ex, from + w))
+    if (fits) last = from
+    return `<line x1="${ex}" x2="${ex}" y1="${T - 14}" y2="${H - B}" stroke="var(--muted)" stroke-width="1.5"/>${fits ? `<text x="${right ? ex + 4 : ex - 4}" y="${T - 6}" text-anchor="${right ? 'start' : 'end'}">${e.label}</text>` : ''}`
+  }).join('')
+  // 曲线正好压在线的上方时，文字放到线下面
+  const under = now.slice(0, Math.ceil(r.n / 4)).some(v => y(v) < y(m.limit) + 2 && y(v) > y(m.limit) - 20)
+  const limit = near && m.limit <= top ? `<line x1="${L}" x2="${W - R}" y1="${y(m.limit)}" y2="${y(m.limit)}" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="6 4"/><text x="${L + 4}" y="${y(m.limit) + (under ? 14 : m.limit === top ? 13 : -5)}">${m.limitName}</text>` : ''
+  box.innerHTML = `<svg viewBox="0 0 ${W} ${H}" tabindex="0" role="img" aria-label="${esc(m.name)},${r.name},现在 ${show(m, now.at(-1))} ${m.unit}。左右方向键逐点查看，回车看这段时间的日志">
+    ${grid}${ticks}${limit}
+    <path d="${path(prev)}" fill="none" stroke="var(--axis)" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="${path(now)}L${x(r.n - 1)} ${y(0)}L${x(0)} ${y(0)}Z" fill="var(--series)" opacity=".1"/>
+    <path d="${path(now)}" fill="none" stroke="var(--series)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    ${marks}
+    <circle cx="${x(r.n - 1)}" cy="${y(now.at(-1))}" r="4" fill="var(--series)" stroke="var(--panel)" stroke-width="2"/>
+    <g class="cross" visibility="hidden"><line y1="${T}" y2="${H - B}" stroke="var(--axis)"/><circle r="4" fill="var(--series)" stroke="var(--panel)" stroke-width="2"/></g></svg><div class="tip" hidden></div>`
+  const svg = $('svg', box), tip = $('.tip', box), cross = $('.cross', box)
+  let cur = r.n - 1
+  const point = i => {
+    cur = Math.max(0, Math.min(r.n - 1, i))
+    cross.setAttribute('visibility', 'visible')
+    const line = $('line', cross), dot = $('circle', cross)
+    line.setAttribute('x1', x(cur)); line.setAttribute('x2', x(cur)); dot.setAttribute('cx', x(cur)); dot.setAttribute('cy', y(now[cur]))
+    tip.hidden = false
+    const step = r.hours / (r.n - 1), near = events().filter(e => Math.abs(e.h - hours[cur]) <= step).map(e => e.label).join('、')
+    tip.innerHTML = `<div class="muted">${mdhm(at(hours[cur]))}</div><div><i class="key"></i><b>${show(m, now[cur])} ${m.unit}</b>现在</div><div><i class="key prev"></i><b>${show(m, prev[cur])} ${m.unit}</b>${r.prev}</div>${near ? `<div><i class="key mark"></i>${near}</div>` : ''}<div class="muted">点一下看这段时间的日志</div>`
+    const left = x(cur) + 12 + tip.offsetWidth > W ? x(cur) - tip.offsetWidth - 12 : x(cur) + 12
+    tip.style.left = Math.max(0, left) + 'px'; tip.style.top = T + 'px'
+  }
+  const hide = () => { cross.setAttribute('visibility', 'hidden'); tip.hidden = true }
+  const open = () => { const step = r.hours / (r.n - 1), h = hours[cur]; win = [at(h + step), at(Math.max(0, h - step))]; tab = 'logs'; render(true) }
+  svg.onpointermove = e => { const b = svg.getBoundingClientRect(); point(Math.round((e.clientX - b.left - L) / (W - L - R) * (r.n - 1))) }
+  svg.onpointerleave = hide
+  svg.onfocus = () => { if (svg.matches(':focus-visible')) point(cur) }
+  svg.onblur = hide
+  svg.onclick = open
+  svg.onkeydown = e => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') { e.preventDefault(); point(cur + (e.key === 'ArrowLeft' ? -1 : 1)) }
+    if (e.key === 'Enter') open()
+  }
+}
+
+// ── 各种情形下的结论 ──
+const ISSUES = {
+  ok: [],
+  warn: [
+    ['warn', '磁盘用了 86%', '按最近 7 天的速度，约 9 天后写满。占得最多的是备份（38 GB）。', 'server', '看服务器'],
+    ['warn', '昨晚的备份失败了', '导出数据库时连接断了。最近一份能用的备份是前天的。', 'jobs', '看备份'],
+  ],
+  bad: [
+    ['bad', '错误率 6.2%，22 分钟前开始', '正好在 v1.8.0 发版之后。出错最多的接口：POST /api/v1/frontend/widgets。', 'app', '看应用'],
+    ['bad', '14 个数据库请求在等锁', '最久的等了 48 秒，都被同一条更新语句挡住。', 'db', '看数据库'],
+    ['warn', '业务进程的连接池快满了：19 / 20', '等锁的请求占着连接不放，多半是上一条引起的。', 'db', '看连接池'],
+  ],
+}
+const pick = (ok, warn, bad) => ({ ok, warn, bad })[scen]
+const TABS = [['overview', '总览'], ['app', '应用'], ['db', '数据库和依赖'], ['server', '服务器'], ['jobs', '后台任务'], ['logs', '日志']]
+const tabState = k => { const s = ISSUES[scen].filter(i => i[3] === k).map(i => i[0]); return s.includes('bad') ? 'bad' : s[0] }
+
+const kpi = (label, value, unit, state, normal, foot, fresh) => `<div class="card kpi"><div class="row"><span class="muted">${label}</span>${fresh ? isNew : ''}${state === 'ok' ? '' : tag(state)}</div><div class="v"><span>${value} <small>${unit}</small></span></div><div class="small muted">${normal}</div><div class="small muted">${foot}</div></div>`
+const kpiOf = (key, normal) => {
+  const { m, now, prev } = series(key), v = now.at(-1), p = prev.at(-1), diff = v - p
+  const state = m.limit !== undefined && v > m.limit ? 'bad' : 'ok'
+  return kpi(m.name.replace(/（.*/, ''), show(m, v), m.unit, state, normal, `${RANGES[range].prev} ${show(m, p)} ${m.unit}${Math.abs(diff) / (p || 1) < .02 ? '' : diff > 0 ? '，高了' : '，低了'}`)
+}
+
+const PAGES = {
+  overview() {
+    const list = ISSUES[scen], worst = list.some(i => i[0] === 'bad') ? 'bad' : list.length ? 'warn' : 'ok'
+    const parts = [
+      ['网站（前端）', 'ok', '页面打开 1.6 秒', '2.5 秒以内', 'app'],
+      ['业务进程 app', pick('ok', 'ok', 'bad'), pick('错误率 0.2%', '错误率 0.2%', '错误率 6.2%'), '1% 以内', 'app'],
+      ['认证进程 idm', 'ok', '错误率 0.0%', '1% 以内', 'app'],
+      ['Postgres', pick('ok', 'ok', 'bad'), pick('没有请求在等锁', '没有请求在等锁', '14 个请求在等锁'), '等锁不超过 5 秒', 'db'],
+      ['Redis', 'ok', '内存 38 / 512 MB', '低于 80%', 'db'],
+      ['NATS', 'ok', '积压 0 条', '1000 条以内', 'db'],
+      ['文件存储 MinIO', 'ok', '能读能写', '—', 'db'],
+      ['服务器', pick('ok', 'warn', 'ok'), pick('磁盘 61%', '磁盘 86%', '磁盘 61%'), '低于 80%', 'server'],
+      ['后台任务', 'ok', '10 个都在跑', '—', 'jobs'],
+      ['备份', pick('ok', 'warn', 'ok'), pick('昨晚成功', '昨晚失败', '昨晚成功'), '每天一份', 'jobs'],
+    ]
+    return `<section class="verdict ${worst}"><div class="top">${tag(worst)}${{ ok: '一切正常', warn: `能正常用，有 ${list.length} 件事要处理`, bad: '正在出故障，用户会受影响' }[worst]}</div>
+      ${list.map(i => `<div class="issue">${tag(i[0])}<div><b>${esc(i[1])}</b><div class="muted">${esc(i[2])}</div></div><button class="btn" data-act="tab" data-k="${i[3]}">${i[4]}</button></div>`).join('')}</section>
+    <div class="kpis">${kpiOf('req', '没有上限，看和平时差多少')}${kpiOf('err', '正常：1% 以内')}${kpiOf('p95', '正常：1000 ms 以内')}${kpi('最紧张的资源', pick('磁盘 61%', '磁盘 86%', '连接池 19 / 20'), '', pick('ok', 'warn', 'warn'), pick('提醒线：80%', '提醒线：80%', '提醒线：80%'), pick('其次：内存 59%', '约 9 天后写满', '其次：磁盘 61%'), true)}</div>
+    ${chartBar()}
+    <div class="charts">${['req', 'err', 'p95'].map(chart).join('')}</div>
+    ${sect('各部分状态', table([['部分'], ['状态', 'nw'], ['现在'], ['正常范围'], ['', 'nw']], parts.map(p => [p[0], tag(p[1]), p[2], `<span class="muted">${p[3]}</span>`, go(p[4], '看详情')])), true)}`
+  },
+  app() {
+    const isApp = proc === 'app', bad = scen === 'bad' && isApp
+    const routes = isApp ? [
+      ['POST', '/api/v1/frontend/widgets', 412, bad ? 118 : 0, bad ? 4210 : 96],
+      ['GET', '/api/v1/frontend/widgets', 1286, bad ? 9 : 1, bad ? 1320 : 41],
+      ['GET', '/api/v1/admin/users', 163, 0, 58],
+      ['GET', '/api/v1/admin/auth-events', 74, 0, 83],
+      ['PUT', '/api/v1/frontend/profile', 31, 0, 62],
+      ['GET', '未匹配到接口（多半是扫描）', 207, 0, 2],
+    ] : [['POST', '/api/v1/auth/login', 58, 0, 241], ['POST', '/api/v1/auth/refresh', 392, 0, 19], ['GET', '/api/v1/auth/me', 911, 0, 8]]
+    return `<div class="row">${seg([['app', '业务进程 app'], ['idm', '认证进程 idm']], proc, 'proc', '进程')}<span class="muted">版本 v1.8.0 · 已运行 ${scen === 'bad' ? '22 分钟' : '9 小时'} · 内存 ${isApp ? '412 MB / 1 GB' : '186 MB / 1 GB'} · 处理中 ${bad ? 31 : 2} 个请求</span></div>
+    ${chartBar()}
+    <div class="charts two">${['err', 'p95', 'lcp', 'jserr'].map(chart).join('')}</div>
+    ${sect('接口', table([['接口'], ['状态', 'nw'], ['请求数', 'n'], ['5xx', 'n'], ['95% 快于', 'n']], routes.map(r => [`<code>${r[0]} ${r[1]}</code>`, tag(r[3] / r[2] > .05 ? 'bad' : r[4] > 1000 ? 'warn' : 'ok', r[3] / r[2] > .05 ? '出错多' : r[4] > 1000 ? '变慢' : '正常'), r[2].toLocaleString(), r[3], `${r[4].toLocaleString()} ms`])))}
+    ${sect('页面打开时间', table([['页面'], ['状态', 'nw'], ['访问数', 'n'], ['75% 快于', 'n'], ['前端报错', 'n']], [['/', 'ok', 620, '1.4 秒', 0], ['/admin/users', 'ok', 94, '1.9 秒', 0], ['/admin/monitoring', 'warn', 12, '2.8 秒', 0], ['/widgets', 'ok', 388, '1.6 秒', scen === 'bad' ? 21 : 1]].map(r => [`<code>${r[0]}</code>`, tag(r[1], r[1] === 'ok' ? '正常' : '偏慢'), r[2], r[3], r[4]])), true)}`
+  },
+  db() {
+    const bad = scen === 'bad'
+    const pools = [['app', bad ? 19 : 4, 20], ['idm', 2, 20], ['content', 1, 10], ['search', 1, 10], ['ops', 1, 5]]
+    const facts = [
+      ['连接数', bad ? '71 / 100' : '26 / 100', 'ok', '低于 80'],
+      ['在等锁的请求', bad ? '14 个，最久 48 秒' : '0 个', bad ? 'bad' : 'ok', '不超过 5 秒'],
+      ['最久没结束的事务', bad ? '49 秒' : '0.2 秒', bad ? 'warn' : 'ok', '30 秒以内'],
+      ['缓存命中率', '99.4%', 'ok', '高于 95%'],
+      ['库大小', '12.1 GB，每周 +0.3 GB', 'ok', '—'],
+    ]
+    const slow = [
+      ['update widget set name = $1, updated_at = $2 where id = $3', bad ? 131 : 129, bad ? 4120 : 3, bad ? 61 : 2],
+      ['select … from auth_event where occurred_at < $1 order by … limit $2', 74, 38, bad ? 9 : 24],
+      ['insert into search_index … on conflict do update', 540, 5, bad ? 8 : 21],
+      ['select … from widget where tenant_id = $1 order by … limit $2', 1286, 2, bad ? 7 : 19],
+    ]
+    return `${chartBar()}
+    <div class="charts two">${['conn', 'dbp95'].map(chart).join('')}</div>
+    <div class="pair">${sect('Postgres', table([['项目'], ['现在'], ['状态', 'nw'], ['正常范围']], facts.map(f => [f[0], f[1], tag(f[2]), `<span class="muted">${f[3]}</span>`])), true)}
+    ${sect('连接池', table([['库'], ['占用'], ['', 'n']], pools.map(p => [p[0], meter(p[1], p[2], p[1] / p[2] > .8 ? 'warn' : 'ok', p[0]), `${p[1]} / ${p[2]}`])))}</div>
+    ${sect('谁在等锁', table([['在等的语句'], ['等了', 'n'], ['被谁挡住']], bad ? [['<code>update widget set name = $1 …</code>', '48 秒', '<code>update widget set tag_count = …</code>（v1.8.0 新加的，事务还没结束）'], ['<code>update widget set name = $1 …</code>', '41 秒', '同上'], ['<code>delete from widget where id = $1</code>', '37 秒', '同上，另有 11 个']] : [], '现在没有请求在等锁'), true)}
+    ${sect('最花时间的 SQL', table([['语句'], ['次数', 'n'], ['平均', 'n'], ['占数据库总时间'], ['', 'n']], slow.map(s => [`<code>${esc(s[0])}</code>`, s[1].toLocaleString(), `${s[2].toLocaleString()} ms`, meter(s[3], 100, 'ok', '占比'), `${s[3]}%`])), true, '<span class="muted small">只记语句的样子，不记参数里的内容</span>')}
+    <div class="pair">${sect('最大的表', table([['表'], ['行数', 'n'], ['大小', 'n'], ['近 7 天', 'n']], [['idm.auth_event', '412 万', '3.8 GB', '+0.12 GB'], ['ops.log_record', '96 万', '2.2 GB', '+0.05 GB'], ['search.search_index', '58 万', '1.9 GB', '+0.04 GB'], ['app.widget', '21 万', '0.6 GB', '+0.02 GB']].map(r => [`<code>${r[0]}</code>`, ...r.slice(1)])), true)}
+    ${sect('其他依赖', table([['依赖'], ['状态', 'nw'], ['现在']], [['Redis', tag('ok'), '内存 38 / 512 MB，命中率 93%，没有因为满了丢数据'], ['NATS', tag('ok'), '积压 0 条，事件流占 212 MB'], ['文件存储 MinIO', tag('ok'), pick('15 GB，4.1 万个文件', '19 GB，5.2 万个文件', '15 GB，4.1 万个文件')]]), true)}</div>`
+  },
+  server() {
+    const w = scen === 'warn'
+    const use = w ? [['备份', 38, '+7.6 GB'], ['上传的文件', 19, '+2.1 GB'], ['数据库', 14, '+0.4 GB'], ['Docker 镜像', 9, '+0.3 GB'], ['日志', 2, '+0.1 GB'], ['其他', 4, '—']] : [['备份', 20, '+0.3 GB'], ['上传的文件', 15, '+0.2 GB'], ['数据库', 12, '+0.3 GB'], ['Docker 镜像', 8, '—'], ['日志', 2, '—'], ['其他', 4, '—']]
+    const box = [['nginx', '1%', 41, 320], ['web', '2%', 214, 768], ['app', scen === 'bad' ? '38%' : '6%', 412, 1024], ['idm', '2%', 186, 1024], ['pg', scen === 'bad' ? '51%' : '9%', 1630, 0], ['minio', '1%', 388, 2048], ['nats', '1%', 96, 1024], ['redis', '1%', 38, 512]]
+    const up = scen === 'bad' ? '22 分钟' : '9 小时'
+    return `<p class="muted">4 核 · 8 GB 内存 · 100 GB 磁盘 · 已开机 2 天 14 小时</p>
+    ${chartBar()}
+    <div class="charts two">${['disk', 'mem', 'cpu', 'net'].map(chart).join('')}</div>
+    <div class="pair">${sect('磁盘被什么占了', table([['内容'], ['占用'], ['', 'n'], ['近 7 天', 'n']], use.map(u => [u[0], meter(u[1], 100, 'ok', u[0]), `${u[1]} GB`, u[2]])), true, w ? tag('warn', '约 9 天后写满') : '')}
+    ${sect('容器', table([['容器'], ['状态', 'nw'], ['CPU', 'n'], ['内存 / 上限', 'n'], ['已运行', 'nw'], ['近 7 天异常重启', 'n']], box.map(b => [b[0], tag('ok', '在跑'), b[1], `${b[2].toLocaleString()} MB / ${b[3] ? b[3] >= 1024 ? b[3] / 1024 + ' GB' : b[3] + ' MB' : '不限'}`, ['app', 'idm', 'web'].includes(b[0]) ? up : '2 天 14 小时', 0])), true)}</div>`
+  },
+  jobs() {
+    const jobs = [
+      ['发布事件', 'outbox_relay', '每秒', '1 秒前', '发出 0 条'],
+      ['更新搜索索引', 'search_projector', '有事件就跑', '2 分钟前', '积压 0 条'],
+      ['写登录日志', 'auth_event_projector', '有事件就跑', '40 秒前', '积压 0 条'],
+      ['推送实时更新', 'widget_event_receiver', '有事件就跑', '2 分钟前', '—'],
+      ['清理过期登录日志', 'auth_event_retention', '定时', '3 小时前', '删了 1,204 条'],
+      ['清理过期数据', 'table_retention', '定时', '1 小时前', '删了 318 条'],
+      ['监控：采样', 'monitoring_sampler', '15 秒', '6 秒前', '—'],
+      ['监控：存历史', 'monitoring_minute_flusher', '每分钟', '31 秒前', '—'],
+      ['监控：存日志', 'monitoring_log_writer', '有日志就写', '4 分钟前', '丢弃 0 条'],
+      ['监控：清理历史', 'monitoring_retention', '每小时', '22 分钟前', '删了 1,440 行'],
+    ]
+    const fail = scen === 'warn'
+    const backups = [0, 1, 2, 3, 4, 5, 6].map(i => {
+      const bad = fail && i === 0
+      return [mdhm(night(i)), tag(bad ? 'bad' : 'ok', bad ? '失败' : '成功'), bad ? '1 分 12 秒' : `4 分 ${pad(38 - i * 3)} 秒`, bad ? '—' : `${(5.4 - i * .1).toFixed(1)} GB`, bad ? '导出数据库时连接断了；没留下半成品' : '库 + 文件']
+    })
+    return `${sect('备份', table([['时间', 'nw'], ['结果', 'nw'], ['用时', 'nw'], ['大小', 'n'], ['说明']], backups), true, fail ? tag('warn', '最近一份能用的是前天的') : '<span class="muted">下次：今晚 03:00</span>')}
+    ${sect('后台任务', table([['任务'], ['状态', 'nw'], ['多久跑一次', 'nw'], ['上次', 'nw'], ['结果'], ['24 小时内出错重启', 'n']], jobs.map(j => [`${j[0]}<br><code class="muted">${j[1]}</code>`, tag('ok'), j[2], j[3], j[4], 0])), true)}`
+  },
+  logs() {
+    const bad = scen === 'bad'
+    const rows = [
+      ...(bad ? [[.02, 'bad', '业务 app', 'POST /api/v1/frontend/widgets 返回 500：等锁超时', '7f3a'], [.05, 'bad', '前端', '保存失败：请求返回 500(/widgets)', '7f3a'], [.09, 'warn', '业务 app', 'GET /api/v1/frontend/widgets 用了 1,320 ms', 'b81c'], [.2, 'bad', '业务 app', '从连接池拿连接超时', '2e90'], [.36, 'warn', '业务 app', 'POST /api/v1/frontend/widgets 用了 3,870 ms', 'c44d']] : []),
+      ...(scen === 'warn' ? [[.3, 'warn', '服务器', '磁盘用了 86%，超过提醒线 80%', '—']] : []),
+      [.7, 'warn', '业务 app', 'GET /api/v1/admin/auth-events 用了 1,104 ms', '91aa'],
+      [3.2, 'warn', '认证 idm', 'Redis 连接断开，1 秒后恢复', '—'],
+      [8.9, 'warn', '前端', '加载页面文件失败（旧版本的文件，刷新后正常）', '—'],
+      [21, 'bad', '业务 app', 'GET /api/v1/frontend/widgets 返回 500：数据库连接断开', '05be'],
+    ].filter(r => !win || (at(r[0]) >= win[0] && at(r[0]) <= win[1]))
+    return `<div class="row"><input class="btn" style="cursor:text" placeholder="搜索消息、来源、接口…" aria-label="搜索"><select class="btn" aria-label="级别"><option>全部级别</option><option>只看错误</option></select><select class="btn" aria-label="服务"><option>全部服务</option><option>业务 app</option><option>认证 idm</option><option>前端</option><option>服务器</option></select>${win ? `<span class="tag plain">${mdhm(win[0])} – ${hm(win[1])}</span><button class="link" data-act="clearwin">清除时间段</button>` : ''}<span class="muted push">和现在的日志页一样，只多了「服务器」这个来源</span></div>
+    ${table([['时间', 'nw'], ['级别', 'nw'], ['服务', 'nw'], ['消息'], ['请求编号', 'nw']], rows.map(r => [mdhm(at(r[0])), tag(r[1], r[1] === 'bad' ? '错误' : '警告'), r[2], esc(r[3]), `<code>${r[4]}</code>`]), '这段时间没有警告或错误日志')}`
+  },
+}
+
+function render(top) {
+  const hold = document.activeElement?.dataset?.act ? [document.activeElement.dataset.act, document.activeElement.dataset.k] : null
+  $('#main').innerHTML = `<div class="row"><h1>系统监控</h1><span class="tag plain push">更新于 ${hm(new Date())}</span></div>
+  <div class="tabs" role="tablist">${TABS.map(([k, t]) => `<button role="tab" data-act="tab" data-k="${k}" aria-selected="${k === tab}">${t}${tabState(k) ? tag(tabState(k), String(ISSUES[scen].filter(i => i[3] === k).length)) : ''}</button>`).join('')}</div>` + PAGES[tab]()
+  $('#scen').innerHTML = [['ok', '一切正常'], ['warn', '有两件事要注意'], ['bad', '正在出故障']].map(([k, t]) => `<button data-act="scen" data-k="${k}" aria-pressed="${k === scen}">${t}</button>`).join('')
+  $$('[data-chart]').forEach(draw)
+  if (hold) $$(`[data-act="${hold[0]}"]`).find(b => b.dataset.k === hold[1])?.focus({ preventScroll: true })
+  if (top) scrollTo(0, 0)
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('[data-act]'); if (!b) return
+  const { act, k } = b.dataset
+  if (act === 'tab') { tab = k; win = null; render(true) }
+  if (act === 'range') { range = k; render() }
+  if (act === 'view') { view = k; render() }
+  if (act === 'proc') { proc = k; render() }
+  if (act === 'scen') { scen = k; win = null; render() }
+  if (act === 'clearwin') { win = null; render() }
+})
+$('#marknew').onchange = e => document.body.classList.toggle('shownew', e.target.checked)
+$('#theme').onclick = () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === 'dark' ? 'light' : 'dark' }
+if (matchMedia('(prefers-color-scheme: dark)').matches) document.documentElement.dataset.theme = 'dark'
+let width = innerWidth
+addEventListener('resize', () => { if (innerWidth !== width) { width = innerWidth; $$('[data-chart]').forEach(draw) } })
+render()
+</script>
+</body>
+</html>

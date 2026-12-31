@@ -26,6 +26,8 @@ echo "═══ baserust/scripts/tests/migrate-memory.test.sh"
 bash baserust/scripts/tests/migrate-memory.test.sh
 echo "═══ deploy-rebuild-search.test.sh"
 in_pg_image scripts/tests/deploy-rebuild-search.test.sh
+echo "═══ host-report.test.sh"
+in_pg_image scripts/tests/host-report.test.sh
 echo "═══ db-ensure-roles.test.sh"
 TEST_PG_CONTAINER="$pg" bash scripts/tests/db-ensure-roles.test.sh
 echo "═══ init.test.sh"

@@ -329,7 +329,7 @@ cp "$ENV_PROD" "$PKG/.env"
 cp "$SECRETS/keys/prod-ed25519.pem" "$SECRETS/keys/prod-ed25519.pub.pem" "$PKG/keys/"
 cp "$SECRETS/seed.prod.toml" "$PKG/seed.prod.toml"
 cp -R baserust/scripts/initdb "$PKG/scripts/initdb"
-cp scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$PKG/"
+cp scripts/prod/{deploy,lib,backup,restore,rollback,host-report}.sh "$PKG/"
 chmod 600 "$PKG/.env" "$PKG/keys/prod-ed25519.pem" "$PKG/seed.prod.toml"
 chmod +x "$PKG"/*.sh
 # 版本信息:总仓库与各子模块的提交号;有没提交的改动会标出来(这种包没法从仓库复现)。再加每个镜像的名字和 ID。

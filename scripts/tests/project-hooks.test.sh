@@ -159,7 +159,7 @@ check "包里没有 compose.project.yml" no "$(exists "$P/compose.project.yml")"
 check "docker-compose.prod.yml = 原文件只换了 tag 占位" same "$(sed -e 's/\${APP_IMAGE_TAG:-latest}/app0000000000/' -e 's/\${MIGRATE_IMAGE_TAG:-latest}/migrate0000000000/' baserust/docker-compose.prod.yml | cmp -s - "$P/docker-compose.prod.yml" && echo same || echo differs)"
 check "compose.web.yml = 原文件只换了 tag 占位" same "$(sed 's/\${WEB_IMAGE_TAG:-latest}/web0000000000/' deploy/prod/compose.web.yml | cmp -s - "$P/compose.web.yml" && echo same || echo differs)"
 check "VERSION 里只有底座的 8 个镜像" "app migrate web postgres nginx minio nats redis" "$(sed -n 's/^image \([^:]*\):.*/\1/p' "$P/VERSION" | words)"
-check "部署包的文件清单不变" "VERSION backup.sh compose.web.yml deploy.sh docker-compose.prod.yml keys lib.sh nginx.conf restore.sh rollback.sh scripts seed.prod.toml" \
+check "部署包的文件清单不变" "VERSION backup.sh compose.web.yml deploy.sh docker-compose.prod.yml host-report.sh keys lib.sh nginx.conf restore.sh rollback.sh scripts seed.prod.toml" \
   "$(ls "$P" | LC_ALL=C sort | words)"
 
 echo "▶ build.sh:钩子写错,在构建之前停下"

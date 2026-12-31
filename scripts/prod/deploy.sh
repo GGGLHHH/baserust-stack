@@ -3,7 +3,8 @@
 #
 # 检查 → 载入镜像(部署包旁边 images/ 下有的才载入,没有的沿用本机已有的)→ 升级时先备份一次数据库,有新迁移就在这份备份上
 # 试跑一遍(原来的服务还在跑,没通过就停在这里)→ 配置存进 DEPLOY_DIR/releases/<包名>/ 并装到 DEPLOY_DIR → 起数据库、把账号对齐到 .env
-# → 有新迁移就停 app / idm 跑完 → up -d 并等全部健康检查通过、经网关请求一遍 → 装每日备份的定时任务、清掉多余的旧版本。
+# → 有新迁移就停 app / idm 跑完 → up -d 并等全部健康检查通过、经网关请求一遍 → 装定时任务(每日备份、每分钟收集服务器状况)、
+# 清掉多余的旧版本。
 # 数据(DEPLOY_DIR/data 下的 postgres / minio / nats / redis)不会被动。出问题退回上一版:DEPLOY_DIR/rollback.sh。
 # compose 项目名取 .env 的 COMPOSE_PROJECT_NAME:同一台服务器上多个项目各用各的名字、端口和目录。
 #
@@ -17,7 +18,7 @@ umask 077
 cd "$(dirname "${BASH_SOURCE[0]}")"
 PKG_DIR="$(pwd -P)"
 IMAGES_DIR="${DEPLOY_IMAGES_DIR:-$PKG_DIR/images}"
-TOOLS=(lib.sh backup.sh restore.sh rollback.sh)
+TOOLS=(lib.sh backup.sh restore.sh rollback.sh host-report.sh)
 # shellcheck source=scripts/prod/lib.sh
 . "$PKG_DIR/lib.sh"
 
@@ -44,7 +45,7 @@ RELEASE="$(sed -n 's/^package: //p' VERSION)"
 [ -n "$RELEASE" ] || die "包不完整:VERSION 里没有包名"
 DEPLOY_DIR="${DEPLOY_DIR:-$(env_of DEPLOY_DIR)}"
 DEPLOY_DIR="${DEPLOY_DIR:-/opt/$NAME/prod}"
-BACKUP_TIME="$(env_of BACKUP_TIME)"; BACKUP_TIME="${BACKUP_TIME:-03:30}"
+BACKUP_TIME="$(backup_schedule)"
 [ "$BACKUP_TIME" = off ] || [[ "$BACKUP_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] \
   || die ".env 的 BACKUP_TIME 要写成 HH:MM 或 off,现在是 $BACKUP_TIME"
 
@@ -233,12 +234,59 @@ elif [ -d /etc/cron.d ]; then
 else
   echo "  ⚠️ 这台机器没有 systemd 也没有 /etc/cron.d,定时任务没装上:自己定时执行 bash $DEPLOY_DIR/backup.sh"
 fi
-backup_dir="$(env_of BACKUP_DIR)"; backup_dir="${backup_dir:-/opt/$NAME-backup}"
+backup_dir="$(backup_directory)"
 mkdir -p "$backup_dir"
 if [ "$(stat -c %d "$backup_dir")" = "$(stat -c %d data)" ]; then
   echo "  ⚠️ 备份目录 $backup_dir 和数据在同一个磁盘分区:盘坏了一起没。换到另一块盘(.env.prod 的 BACKUP_DIR),或者再同步一份到别的机器"
 fi
 
+# ── 收集服务器状况的定时任务 ───────────────────────────
+# 后台「系统监控」的「服务器」页要的数据,每分钟一次(见 host-report.sh 的文件头)。
+step "收集服务器状况(后台监控页用)"
+unit="$NAME-host-report"
+units=(/etc/systemd/system/"$unit".service /etc/systemd/system/"$unit".timer)
+if [ -d /run/systemd/system ]; then
+  # 一分钟一次,「开始」「结束」不用都记进系统日志(LogLevelMax);脚本平时不出声,出声就是报错(SyslogLevel)
+  cat >"${units[0]}" <<EOF
+[Unit]
+Description=$NAME 收集服务器状况
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env bash $DEPLOY_DIR/host-report.sh
+Nice=10
+IOSchedulingClass=idle
+SyslogLevel=err
+LogLevelMax=warning
+EOF
+  cat >"${units[1]}" <<EOF
+[Unit]
+Description=每分钟收集一次服务器状况($NAME)
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+EOF
+  chmod 644 "${units[@]}"
+  rm -f "/etc/cron.d/$unit"
+  systemctl daemon-reload
+  systemctl enable --now "$unit.timer" >/dev/null 2>&1 || die "装定时任务失败:systemctl status $unit.timer"
+  echo "  每分钟一次(systemd 定时任务 $unit.timer)"
+elif [ -d /etc/cron.d ]; then
+  echo "* * * * * root bash $DEPLOY_DIR/host-report.sh >$DEPLOY_DIR/host-report.log 2>&1" >"/etc/cron.d/$unit"
+  chmod 644 "/etc/cron.d/$unit"
+  echo "  每分钟一次(/etc/cron.d/$unit)"
+else
+  echo "  ⚠️ 没有 systemd 也没有 /etc/cron.d:监控页的「服务器」不会更新,要的话自己定时执行 bash $DEPLOY_DIR/host-report.sh"
+fi
+# 马上来一份,不用等下一分钟。它出错不算部署失败:网站已经好了
+bash ./host-report.sh || echo "  ⚠️ 没收集成(上面是报错),监控页的「服务器」没有数据;网站不受影响"
+
+record_release release
 finish_release
 
 echo

@@ -162,7 +162,7 @@ make_pkg() { # $1=版本号 $2=镜像 tag $3=项目镜像的 tag(给了就带上
   cp "$PROD_SECRETS"/keys/* "$p/keys/"
   cp "$PROD_SECRETS/seed.prod.toml" "$p/"
   cp -R "$STACK/baserust/scripts/initdb" "$p/scripts/initdb"
-  cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$p/"
+  cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback,host-report}.sh "$p/"
   printf 'package: %s\nstack: %s\n' "$1" "$1" >"$p/VERSION"
   if [ -n "${3:-}" ]; then sed "s/\${TRANSCODER_IMAGE_TAG:-latest}/$3/" "$HOOKS/compose.project.yml" >"$p/compose.project.yml"; cp "$HOOKS/project-data" "$p/"; fi
 }
@@ -211,8 +211,17 @@ check "部署目录只给 root 进" 700 "$(stat -c %a "$D")"
 check "老部署存成了一版" yes "$(exists "$D/releases/old/.deployed")"
 check "存档里的镜像不再是 :latest" 0 "$(grep -vh '^ *#' "$D"/releases/old/*.yml | grep -c -- '-\(app\|migrate\|web\):latest' || true)"
 check "数据还在" "2 hello" "$(sql 'select count(*) from app.widgets') $(get keep.txt)"
+HR="$D/data/host-report"
+host() { sql "select ('$(cat "$HR/host.json")'::jsonb) #>> '{$1}'"; }
+check "收集了一份服务器状况,应用的容器里读得到" yes "$(case "$("${COMPOSE[@]}" exec -T -u 10001 app cat /host-report/host.json </dev/null)" in *'"cpu_count"'*) echo yes ;; *) echo no ;; esac)"
+check "常驻的容器都在,都在跑;一次性的不在" "app idm minio nats nginx pg redis web|running" \
+  "$(sql "select string_agg(c->>'name', ' ' order by c->>'name') || '|' || string_agg(distinct c->>'state', ' ') from jsonb_array_elements('$(cat "$HR/host.json")'::jsonb->'containers') c")"
+check "磁盘有数" yes "$([ "$(host disk,total_bytes)" -gt 0 ] && [ "$(host disk_usage,2,bytes)" -gt 0 ] && echo yes || echo no)"
+check "记了发版" release "$(tail -n 1 "$HR/releases.jsonl" | sed 's/.*"kind":"\([a-z]*\)".*/\1/')"
+check "升级前的那份备份记了一笔" '"scope":"database_only" "succeeded":true' "$(tail -n 1 "$HR/backups.jsonl" | grep -o '"scope":"[a-z_]*"\|"succeeded":[a-z]*' | tr '\n' ' ' | sed 's/ $//')"
 run 0 bash "$D/rollback.sh"
 check "退回老部署" "v0 v0" "$(running)"
+check "记了退回" rollback "$(tail -n 1 "$HR/releases.jsonl" | sed 's/.*"kind":"\([a-z]*\)".*/\1/')"
 run 0 bash "$D/rollback.sh" v1
 check "指名再回到 v1" "v1 v1" "$(running)"
 
@@ -265,6 +274,7 @@ first="$(last_backup "$DAILY")"
 check "文件也备份了" yes "$(exists "$BK/$first/minio/content/keep.txt/xl.meta")"
 check "导出用 zstd 压" zstd "$("${COMPOSE[@]}" exec -T pg pg_restore -l <"$BK/$first/db.dump" | sed -n 's/^; *Compression: //p')"
 check "备份目录只给 root 进" 700 "$(stat -c %a "$BK")"
+check "备份的结果记了一笔" '"scope":"full" "succeeded":true' "$(tail -n 1 "$HR/backups.jsonl" | grep -o '"scope":"[a-z_]*"\|"succeeded":[a-z]*' | tr '\n' ' ' | sed 's/ $//')"
 mc 'mc rm -q l/content/gone.txt >/dev/null'
 put new.txt new
 sleep 1
@@ -278,6 +288,7 @@ before="$(backups . | tr '\n' ' ')"
 run 0 "${COMPOSE[@]}" stop pg
 run 1 bash "$D/backup.sh"
 run 0 "${COMPOSE[@]}" start pg
+check "失败也记,带着原因" '"succeeded":false,"error":"数据库没在跑"}' "$(tail -n 1 "$HR/backups.jsonl" | sed 's/.*"succeeded"/"succeeded"/')"
 check "数据库没在跑:备份失败,已有的一份没少,没有半成品" "$before 0" "$(backups . | tr '\n' ' ') $(find "$BK" -maxdepth 1 -name '.partial-*' | wc -l)"
 until sql 'select 1' >/dev/null 2>&1; do sleep 0.5; done
 sql "create table app.broken (x int)" >/dev/null
