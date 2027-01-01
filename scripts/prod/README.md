@@ -217,7 +217,7 @@ TRANSCODER_WORKERS=2
    不看「读模型是不是空的」—— 服务一起来投影器就会写行,那个判据靠不住。`DEPLOY_REBUILD_SEARCH=1` 强制跑
    (投影漂移、手动改过库时用)。
 8. 经 nginx 真的请求一遍 `/health`(app)、`/`(前端)、`/api/v1/frontend/auth/me`(idm,期望 401):不通就算部署失败。
-9. 装每日备份的定时任务;旧版本只留最近 3 版(`DEPLOY_KEEP_RELEASES`),多出来的连同它们的自家镜像一起删。
+9. 装定时任务:每日备份、每分钟收集一次服务器状况(见[监控数据](#监控数据)),并记下这次发版;旧版本只留最近 3 版(`DEPLOY_KEEP_RELEASES`),多出来的连同它们的自家镜像一起删。
    第三方镜像不删(同机别的项目可能在用),升过版本后想腾空间就自己 `docker image rm`。
 
 数据全在 `DEPLOY_DIR/data/`(postgres / minio / nats / redis),部署只换镜像和配置,不动数据。
@@ -259,6 +259,7 @@ bash rollback.sh                 # 退回上一版(镜像和配置都在服务�
 - 定时任务是 systemd timer:`systemctl list-timers | grep backup` 看下次什么时候跑,`journalctl -u <项目名>-backup` 看结果,
   `systemctl --failed` 看有没有失败。关机错过的那次,开机后补跑。没有 systemd 的机器用 `/etc/cron.d`。
 - 失败时退出码非零、不留半成品、不动已有的备份;只有成功了才清理多出来的旧备份。
+- 成没成、为什么没成,后台「系统监控 → 后台任务」里看得到;失败、超过一天没有成功的,总览会提示。
 - **不含 `.env` 和密钥**:它们的来源是打包那台机器上的 `.env.prod` 和 `prod-secrets/`,在那边另外备份。
 
 **再放一份到别的机器**(服务器整个没了,备份盘也在上面)。在另一台机器上定时拉,用服务器上的只读账号或密钥;`-H` 保留硬链接:
@@ -325,7 +326,29 @@ select ops.recount_day_rollups(), ops.recount_log_hours();
    记下从第 3 步到能登录用了多久 —— 这就是真出事时的恢复时间。
 5. 收掉:`docker compose -p <项目名>-drill -f docker-compose.prod.yml -f compose.web.yml down`,再删 `/opt/<项目名>-drill` 和本机的 `/tmp/drill*`。
 
+## 监控数据
+
+后台「系统监控」的「服务器」「备份」和曲线上的发版标记,数据来自部署目录的 `data/host-report/`,应用的容器只读地挂着它:
+
+| 文件 | 谁写 | |
+|---|---|---|
+| `host.json` | `host-report.sh`,每分钟 | CPU、内存、磁盘(被什么占了每小时统计一次)、网络、本项目的各容器 |
+| `backups.jsonl` | `backup.sh` | 每次备份一行:成没成、多久、多大、失败的原因 |
+| `releases.jsonl` | `deploy.sh`、`rollback.sh` | 每次发版、退回一行 |
+
+- 不让应用连 docker:能连 docker 就等于有整台服务器的 root。所以由主机上的脚本写文件,应用只读。
+- 定时任务:`systemctl list-timers | grep host-report`;出错看 `journalctl -u <项目名>-host-report`(平时不出声)。没有 systemd 的机器用 `/etc/cron.d`。
+- 超过 5 分钟没有新数据,总览会提示「收不到服务器的数据」。
+- 项目不要了、手动清理服务器时,连同 `/etc/systemd/system/<项目名>-{backup,host-report}.{service,timer}` 一起删。
+
 ## 特定版本的升级说明
+
+### 升级到带服务器监控的版本(2027-01)
+
+- **这一次会重建数据库容器**(多了启动参数 `shared_preload_libraries=pg_stat_statements`,「最花时间的 SQL」用),停站比平时多几秒。数据不动。
+- `.env.prod` 里用 `PG_EXTRA_ARGS` 自己设过 `shared_preload_libraries` 的,把 `pg_stat_statements` 加进去,否则后面的会盖掉前面的。
+- ops 账号会多一个只读权限 `pg_read_all_stats`(看得到别的账号的会话和语句统计,读不到它们的表),部署时自动授予。
+- 磁盘「约几天后写满」要攒两天数据才有,「近 7 天」的涨幅要攒七天。
 
 ### 升级到带 Redis 的版本
 

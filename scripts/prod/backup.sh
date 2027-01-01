@@ -17,6 +17,7 @@
 #   VERSION       备份时跑的是哪一版
 # 先写进 .partial-* 再改名:看得到的备份目录都是完整的。失败时退出码非零、删掉半成品、已有的备份一份都不动;
 # 只有这次成功了才清理多出来的旧备份。
+# 成没成都记一行到 data/host-report/backups.jsonl,后台监控页的「备份」读它。
 #
 # 三份数据的时间点:先导库,再复制文件,所以库里引用的文件都在(备份期间新传的文件会多出来,没有害处;恰好在这期间
 # 删掉的文件,恢复后那条记录打不开)。NATS 不备份,恢复时从库里的发件箱重建(见 lib.sh 的 reset_jetstream)。
@@ -44,10 +45,30 @@ done
 need_root_and_docker
 cd "$DIR" || die "进不去 $DIR"
 load_project
-DEST="${BACKUP_DIR:-$(env_of BACKUP_DIR)}"; DEST="${DEST:-/opt/$NAME-backup}"
+DEST="$(backup_directory)"
 KEEP="${BACKUP_KEEP:-$(env_of BACKUP_KEEP)}"; KEEP="${KEEP:-7}"
 [[ "$DEST" = /* ]] || die "BACKUP_DIR 要写绝对路径:$DEST"
 [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || die "BACKUP_KEEP 要是正整数:$KEEP"
+
+# 从这里起,不管怎么结束都记一笔。原因取最后一次 die 说的话(写进文件:die 可能在子 shell 里)。
+STARTED="$(date +%s)"; PARTIAL=; STAMP=
+prepare_host_report
+REASON="$HOST_REPORT/.backup-error"
+rm -f "$REASON"
+die() { echo "❌ $*" >&2; echo "$*" >"$REASON"; exit 1; }
+finish() {
+  local rc=$? scope=full result
+  [ -z "$PARTIAL" ] || rm -rf "$PARTIAL"
+  [ -z "$DB_ONLY" ] || scope=database_only
+  if [ "$rc" -eq 0 ]; then
+    result="\"succeeded\":true,\"bytes\":$(du -sk "$DEST/$STAMP" | awk '{ printf "%.0f", $1 * 1024 }')"
+  else
+    result="\"succeeded\":false,\"error\":$(json_string "$(cat "$REASON" 2>/dev/null || echo "中断了(退出码 $rc)")")"
+  fi
+  rm -f "$REASON"
+  record_event backups.jsonl "{\"at\":\"$(utc "$STARTED")\",\"scope\":\"$scope\",\"duration_secs\":$(($(date +%s) - STARTED)),$result}"
+}
+trap finish EXIT
 
 mkdir -p "$DEST"
 chmod 700 "$DEST"   # 里面是全部业务数据
@@ -58,9 +79,8 @@ flock -w 3600 9 || die "等了一小时,另一个备份还没做完($DEST/.lock)
 find "$DEST" -mindepth 1 -maxdepth 1 -name '.partial-*' -exec rm -rf {} +
 
 STAMP="$(date +%Y%m%d-%H%M%S)${TAG:+-$TAG}"
-PARTIAL="$DEST/.partial-$STAMP"
 [ ! -e "$DEST/$STAMP" ] || die "$DEST/$STAMP 已存在"
-trap 'rm -rf "$PARTIAL"' EXIT
+PARTIAL="$DEST/.partial-$STAMP"
 mkdir "$PARTIAL"
 
 # 同一类备份的目录,新的在前。别的东西(别的 tag、手工放进来的目录)不算,也就不会被清掉。
@@ -168,7 +188,7 @@ cp VERSION "$PARTIAL/VERSION" 2>/dev/null || true
 (cd "$PARTIAL" && sha256sum "${sums[@]}" >SHA256SUMS)
 sync "$PARTIAL/db.dump" "$PARTIAL/SHA256SUMS"
 mv "$PARTIAL" "$DEST/$STAMP"
-trap - EXIT
+PARTIAL=
 
 same_kind | awk -v keep="$KEEP" 'NR > keep' | while read -r old; do
   echo "  清掉旧备份 $old"

@@ -104,6 +104,7 @@ else
   prepare_roles
   start_stack
 fi
+record_release rollback
 touch "$RELEASES/$TARGET/.deployed"
 # 退掉的这一版不再算「可以退回的上一版」:否则再执行一次 rollback.sh 又回到它。要回去就指名。
 [ -z "$CURRENT" ] || rm -f "$RELEASES/$CURRENT/.deployed"
