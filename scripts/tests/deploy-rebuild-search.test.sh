@@ -136,7 +136,7 @@ SQL
 # ── 部署包(结构同 build.sh 打出来的;镜像不需要)──
 PKG="$WORK/pkg"
 mkdir -p "$PKG/keys" "$PKG/scripts"
-cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback}.sh "$PKG/"
+cp "$STACK"/scripts/prod/{deploy,lib,backup,restore,rollback,host-report}.sh "$PKG/"
 cp -R "$INITDB" "$PKG/scripts/initdb"
 touch "$PKG/docker-compose.prod.yml" "$PKG/compose.web.yml" "$PKG/nginx.conf" "$PKG/seed.prod.toml" \
   "$PKG/keys/prod-ed25519.pem" "$PKG/keys/prod-ed25519.pub.pem"
